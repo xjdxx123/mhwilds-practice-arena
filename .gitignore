@@ -1,0 +1,10 @@
+# Third-party tools and backups that are kept locally: not ours to pass on.
+vendor/
+tools/blender/user_scripts/
+tools/blender/config/
+
+# Built by tools/make_release.py
+dist/
+
+__pycache__/
+*.pyc

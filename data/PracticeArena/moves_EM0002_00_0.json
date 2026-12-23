@@ -1,0 +1,60 @@
+{
+    "monster": "EM0002_00_0",
+    "moves": {
+        "-1/-1": {
+            "pts": null,
+            "starts": 1
+        },
+        "0/0": {
+            "name": "SysIdle",
+            "pts": null,
+            "starts": 1
+        },
+        "0/13": {
+            "name": "SmellSearchMinFly",
+            "pts": null,
+            "starts": 3
+        },
+        "0/15": {
+            "name": "SmellSearchMaxFly",
+            "pts": null,
+            "starts": 2
+        },
+        "0/31": {
+            "name": "Walk",
+            "pts": null,
+            "starts": 1
+        },
+        "0/32": {
+            "name": "ToWalkStop",
+            "pts": null,
+            "starts": 1
+        },
+        "0/47": {
+            "name": "Takeoff",
+            "pts": null,
+            "starts": 1
+        },
+        "0/53": {
+            "name": "Landing",
+            "pts": null,
+            "starts": 1
+        },
+        "0/55": {
+            "name": "Glide",
+            "pts": null,
+            "starts": 2
+        },
+        "0/56": {
+            "name": "ToGlideStop",
+            "pts": null,
+            "starts": 2
+        },
+        "0/9": {
+            "name": "SearchFly",
+            "pts": null,
+            "starts": 2
+        }
+    },
+    "version": 1
+}

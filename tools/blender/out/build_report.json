@@ -1,0 +1,115 @@
+{
+ "blender": "5.3.1",
+ "out": "D:\\project\\mhwilds-practice-arena\\tools\\blender\\out",
+ "ok": true,
+ "addon_version": [
+  0,
+  66
+ ],
+ "geometry": {
+  "tiles": 3600,
+  "lines": 11041,
+  "base_verts": 14400,
+  "line_verts": 14884
+ },
+ "mesh_export": true,
+ "mesh_path": "D:\\project\\mhwilds-practice-arena\\tools\\blender\\out\\pa_floor.mesh.241111606",
+ "mesh_bytes": 879056,
+ "mdf": {
+  "preset": "D:\\project\\mhwilds-practice-arena\\tools\\blender\\user_scripts\\addons\\RE-Mesh-Editor-main\\Presets\\MHWILDS\\Stage Simple.json",
+  "materials": [
+   {
+    "name": "PA_FloorBase",
+    "object": "Material 00 (PA_FloorBase)",
+    "mmtr": "MaterialShader/Variation/Base_simple.mmtr",
+    "set": {
+     "ColorParam": true,
+     "RayTrace_BaseColor": true,
+     "RoughnessParam": true,
+     "MetalParam": true
+    },
+    "textures": [
+     [
+      "BaseDielectricMap",
+      "systems/rendering/NullWhite.tex"
+     ],
+     [
+      "NormalRoughnessOcclusionMap",
+      "systems/rendering/NullNormalRoughnessOcclusion.tex"
+     ],
+     [
+      "noisemap",
+      "MasterMaterial/Textures/bluenoise_msk1.tex"
+     ]
+    ]
+   },
+   {
+    "name": "PA_FloorLine",
+    "object": "Material 01 (PA_FloorLine)",
+    "mmtr": "MaterialShader/Variation/Base_simple.mmtr",
+    "set": {
+     "ColorParam": true,
+     "RayTrace_BaseColor": true,
+     "RoughnessParam": true,
+     "MetalParam": true
+    },
+    "textures": [
+     [
+      "BaseDielectricMap",
+      "systems/rendering/NullWhite.tex"
+     ],
+     [
+      "NormalRoughnessOcclusionMap",
+      "systems/rendering/NullNormalRoughnessOcclusion.tex"
+     ],
+     [
+      "noisemap",
+      "MasterMaterial/Textures/bluenoise_msk1.tex"
+     ]
+    ]
+   }
+  ]
+ },
+ "mdf_export": true,
+ "mdf_path": "D:\\project\\mhwilds-practice-arena\\tools\\blender\\out\\pa_floor.mdf2.45",
+ "mdf_bytes": 5500,
+ "bar": {
+  "geometry": {
+   "verts": 4
+  },
+  "mesh_export": true,
+  "mesh_bytes": 608,
+  "mdf": {
+   "preset": "D:\\project\\mhwilds-practice-arena\\tools\\blender\\user_scripts\\addons\\RE-Mesh-Editor-main\\Presets\\MHWILDS\\Stage Simple.json",
+   "materials": [
+    {
+     "name": "PA_Bar",
+     "object": "Material 00 (PA_Bar)",
+     "mmtr": "MaterialShader/Variation/Base_simple.mmtr",
+     "set": {
+      "ColorParam": true,
+      "RayTrace_BaseColor": true,
+      "RoughnessParam": true,
+      "MetalParam": true
+     },
+     "textures": [
+      [
+       "BaseDielectricMap",
+       "systems/rendering/NullWhite.tex"
+      ],
+      [
+       "NormalRoughnessOcclusionMap",
+       "systems/rendering/NullNormalRoughnessOcclusion.tex"
+      ],
+      [
+       "noisemap",
+       "MasterMaterial/Textures/bluenoise_msk1.tex"
+      ]
+     ]
+    }
+   ]
+  },
+  "mdf_export": true,
+  "mdf_bytes": 2746
+ }
+}

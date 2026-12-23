@@ -1,0 +1,2757 @@
+-- Fake REFramework environment: enough to execute every code path of the
+-- Practice Arena scripts and catch syntax / nil / type errors in OUR code.
+-- It does not prove any game method name is right.
+local AUTORUN = ...
+package.path = AUTORUN .. "/?.lua;" .. package.path
+
+local saved, logs = {}, {}
+local saved_tables = {} -- path -> what was written there last
+local ENUM_NAMES = { "SHELL_TO_TERRAIN", "ST401", "KIJIN_DRINK_G", "KOUKA_G", "KAIRIKI", "NINTAI",
+    "KIJIN_POWDER", "KOUKA_POWDER", "DASH_JUICE", "IMMUNIZER", "HOT_DRINK", "COOLER_DRINK", "EM0001_00_0",
+    "TERRAIN_PLAYER", "JUST_GUARD", "NONE", "NORMAL", "KING" }   -- the last three: 16, 17, 18
+
+local function vec(x, y, z) return { x = x, y = y, z = z } end
+Vector3f = { new = vec }
+Vector4f = { new = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end }
+Matrix4x4f = { identity = function() return {} end }
+Quaternion = { new = function(w, x, y, z) return { w = w, x = x, y = y, z = z } end }
+-- via.AABB stand-in: two corners, convertOBB() gives centre + half size
+ValueType = { new = function(td)
+    return {
+        set_field = function(self, k, v) self[k] = v end,
+        call = function(self, name)
+            if name ~= "convertOBB" then return nil end
+            local a, b = self.minpos, self.maxpos
+            return {
+                __center = vec((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2),
+                __half = vec((b.x - a.x) / 2, (b.y - a.y) / 2, (b.z - a.z) / 2),
+            }
+        end,
+    }
+end }
+
+local mock
+local addr = 1000
+local EMID = setmetatable({}, { __mode = "k" })       -- monster id written into a create arg
+local ELEMS = {}                                      -- scene contents stay the same objects
+local COLS = setmetatable({}, { __mode = "k" })       -- colliders of a Colliders component
+local LEGEND = setmetatable({}, { __mode = "k" })     -- variant written into a create arg
+-- The monsters "on the map": their variant (18 = "KING" in this harness), and whether the
+-- game makes a new monster the variant its request asks for.
+-- The monsters "on the map": their variant (18 = "KING" in this harness), the row of the
+-- difficulty table they have, and whether the game makes a new monster what its request asks for.
+local world = { tier = 18, obey = true, requests = 0, row = 5 }
+-- The game's difficulty table here: 10 rows. Row r: rank 9 (rows 0-3) or 10, grade r % 4 + 1,
+-- health rate 1 + r / 2, attack rate 2 + r - but row 8 has the numbers of row 5 (a quest's own
+-- copy of it) and row 9 is the weakest of rank 10 (health 0.5, attack 9, grade 1).
+local TABLE_ROWS = 10
+local function row_values(row)
+    if row == 9 then return { health = 0.5, attack = 9, grade = 1 } end
+    local like = row == 8 and 5 or row
+    return { health = 1 + like / 2, attack = 2 + like, grade = like % 4 + 1 }
+end
+local RANKID = setmetatable({}, { __mode = "k" })     -- row Guid written into a create arg
+local FLOATR = setmetatable({}, { __mode = "k" })     -- "difficulty adjust range" written into a create arg
+local guids, rate_rows = {}, {}
+local function guid_for(row)
+    if not guids[row] then
+        guids[row] = { __row = row, get_field = function(_, k)
+            if k == "mData1" then return 0xD5A2B300 + row end
+            if k == "mData2" then return 0x4244 end
+            if k == "mData3" then return 0x4E85 end
+            return 0xB0 + tonumber(k:match("(%d)$"))
+        end }
+    end
+    return guids[row]
+end
+local NO_GUID = { __row = -1, get_field = function() return 0 end }
+local function row_of_guid(g)
+    return type(g) == "table" and rawget(g, "__row") or nil
+end
+local function rate_for(row)
+    if not rate_rows[row] then
+        local rv = row_values(row)
+        local values = { get_Health = rv.health, get_Attack = rv.attack, get_RewardGrade = rv.grade }
+        rate_rows[row] = { call = function(_, name) return values[name] end }
+    end
+    return rate_rows[row]
+end
+-- what holds the table: EnemyManager._Setting._Global._Difficulty2 (found by its type)
+local TYPE_OF = { ["app.EnemyManager"] = "app.EnemyManager", _Setting = "app.user_data.EnemyManagerSetting",
+    _Global = "app.user_data.EnemyGlobalParam", _Difficulty2 = "app.user_data.EmParamDifficulty2" }
+local FIELDS = {
+    ["app.EnemyManager"] = { { "_Setting", "app.user_data.EnemyManagerSetting" }, { "_Count", "System.Int32" } },
+    ["app.user_data.EnemyManagerSetting"] = { { "_Zako", "app.user_data.EnemyZakoParam" },
+        { "_List", "app.user_data.EnemyThing[]" }, { "_Global", "app.user_data.EnemyGlobalParam" } },
+    ["app.user_data.EnemyGlobalParam"] = { { "_Difficulty2", "app.user_data.EmParamDifficulty2" } },
+}
+
+local RET = {
+    get_LegendaryID = function(self) return LEGEND[self] or world.tier end,
+    set_LegendaryID = function(self, v) LEGEND[self] = v end,
+    get_RoleID = function() return 0 end,
+    get_IsHardLegendary = function() return false end,
+    set_DifficultyAdjustRange = function(self, n) FLOATR[self] = n end,
+    get_DifficultyAdjustRange = function(self) return FLOATR[self] or 0 end,
+    get_DifficultyRankId = function(self) return RANKID[self] or guid_for(world.row) end,
+    set_DifficultyRankId = function(self, g) RANKID[self] = g end,
+    get_DifficultyRate = function() return rate_for(world.row) end,
+    getDifficultyRate = function(self, g) return rate_for(row_of_guid(g)) end,
+    getDifficultyRankID = function(_, i)
+        if type(i) == "number" and i >= 0 and i < TABLE_ROWS then return guid_for(i) end
+        return NO_GUID
+    end,
+    getDifficultyRate2Index = function(_, g)
+        -- (world.bad_index: from that row on the answer is wrong)
+        if world.bad_index and (row_of_guid(g) or 0) >= world.bad_index then return 3 end
+        return row_of_guid(g) or -1
+    end,
+    -- (asked with a row Guid, or with a monster on the map)
+    getRewardRankFromDifficulty = function(_, x) return (row_of_guid(x) or world.row) < 4 and 9 or 10 end,
+    getRewardGradeFromDifficulty = function(_, x) return row_values(row_of_guid(x) or world.row).grade end,
+    get_Count = function() return TABLE_ROWS end,
+    -- the steps the game drew for a monster on the map: System.Array's getters, boxed numbers
+    get_Length = function(self) return rawget(self, "__kind") == "DifficultyRandomArray" and 3 or 0 end,
+    GetValue = function(self, i)
+        local v = ({ 0, 2, -1 })[i + 1]
+        return { get_field = function(_, name) assert(name == "mValue"); return v end }
+    end,
+    requestCreate = function(self, sub, ctx_id, arg)
+        world.requests = world.requests + 1
+        if world.no_show then return nil end
+        if type(arg) == "table" and EMID[arg] then world.em = EMID[arg] end
+        if world.obey and type(arg) == "table" then
+            if LEGEND[arg] then world.tier = LEGEND[arg] end
+            if RANKID[arg] then world.row = row_of_guid(RANKID[arg]) end
+        end
+        world.max_hp, world.hp, world.items = nil, nil, nil -- a new monster: new objects, its own health
+        -- (a monster whose strength floats: here the game always draws 6% more health)
+        world.float = type(arg) == "table" and FLOATR[arg] and FLOATR[arg] > 0 and FLOATR[arg] or nil
+        return nil
+    end,
+    -- health that can be set (only while a test asks for it: the hunter's health goes the same way)
+    set_MaxHealth = function(_, v) if world.health_model then world.max_hp = v end end,
+    set_Health = function(_, v) if world.health_model then world.hp = v end end,
+    get_NumContactPoints = function() return 1 end,
+    get_Health = function() return world.hp or 100.0 end,
+    get_MaxHealth = function()
+        -- (reset_in: the game gives the monster its own health again after that many reads)
+        if world.max_hp and world.reset_in then
+            world.reset_in = world.reset_in - 1
+            if world.reset_in <= 0 then world.reset_in, world.max_hp, world.hp = nil, nil, nil end
+        end
+        return world.max_hp or (world.float and 212.0) or 200.0
+    end,
+    get_CurrentStage = function() return 1 end,
+    -- 13 = "EM0001_00_0": the quest's own monster. A monster made on request is what was asked for
+    -- (world.em) - unless the game does not make it at all (world.no_show: nothing new appears), or
+    -- puts the quest's own monster there instead (world.own).
+    get_EmID = function(self)
+        if EMID[self] then return EMID[self] end
+        if rawget(self, "__kind") == "get_Browser" and world.em and not world.own then return world.em end
+        return 13
+    end,
+    set_EmID = function(self, v) EMID[self] = v end,
+    get_IsDie = function() return false end,
+    get_IsCapture = function() return false end,
+    get_CharacterValid = function() return true end,
+    get_ContextValid = function() return true end,
+    get_IsActiveQuest = function() return false end,
+    get_IsPlayingQuest = function() return false end,
+    get_Enabled = function() return true end,
+    get_Position = function() return vec(10, 5, 20) end,
+    get_Pos = function() return vec(12, 5, 22) end,
+    get_Parent = function() return nil end,
+    getComponent = function() return nil end,
+    get_Name = function() return "ObjName" end,
+    get_Path = function() return "Stage/Folder" end,
+    get_ResourcePath = function() return "Art/x.mesh" end,
+    get = function() return "MonsterName" end,
+    get_Item = function(self, i)
+        -- (world.stable: the monsters on the map stay the same objects until the game makes a new one)
+        if not world.stable then return mock("item") end
+        world.items = world.items or {}
+        world.items[i] = world.items[i] or mock("item")
+        return world.items[i]
+    end,
+    get_Layer = function() return 3 end,
+    get_Group = function() return 0 end,
+    get_SubGroup = function() return 0 end,
+    get_IgnoreSubGroup = function() return 0 end,
+    get_MaskBits = function() return 255 end,
+    get_Static = function() return true end,
+    getCollidersCount = function() return 2 end,
+    getColliders = function(self, i)
+        COLS[self] = COLS[self] or {}
+        COLS[self][i] = COLS[self][i] or mock("col")
+        return COLS[self][i]
+    end,
+    get_Ground = function() return true end,
+    get_Wall = function() return false end,
+    get_NumGroundContactPoints = function() return 1 end,
+    get_NumLayers = function() return 32 end,
+    get_DrawSelf = function() return true end,
+    get_ModelLocalAABB = function()
+        return { get_field = function(_, k)
+            if k == "minpos" then return vec(-1, -0.1, -2) end
+            return vec(1, 0.1, 2)
+        end }
+    end,
+}
+
+-- a copy of a create arg keeps what was written into it
+RET.MemberwiseClone = function(self)
+    local copy = mock("MemberwiseClone")
+    EMID[copy], LEGEND[copy], RANKID[copy], FLOATR[copy] = EMID[self], LEGEND[self], RANKID[self], FLOATR[self]
+    return copy
+end
+
+function mock(kind)
+    addr = addr + 8
+    local o = { __kind = kind, __addr = addr }
+    local function dispatch(name, ...)
+        local base = name:match("^([%w_%.<>`]+)") or name
+        if RET[base] then return RET[base](o, ...) end
+        if base:find("^set_") or base == "resetKireaji" or base == "clearOptions"
+            or base == "enableAllHits" or base == "enableNearSort" or base == "setRay" then
+            return nil
+        end
+        return mock(base)
+    end
+    return setmetatable(o, {
+        __index = function(_, k)
+            if k == "call" then return function(_, name, ...) return dispatch(name, ...) end end
+            if k == "add_ref" then return function(self) return self end end
+            if k == "get_address" then return function(self) return self.__addr end end
+            if k == "get_field" then
+                return function(_, f)
+                    if f == "Position" then return vec(10, 4.98, 20) end
+                    return mock(f)
+                end
+            end
+            if k == "set_field" then return function() end end
+            if k == "get_elements" then
+                return function()
+                    if kind == "get_Components" then return { mock("comp"), mock("comp") } end
+                    -- the steps a monster's strength floats by: one table of rates (the other is unreadable here)
+                    if kind == "_RandomRateTblArray" then
+                        local v = { _ValueM3 = 0.92, _ValueM2 = 0.95, _ValueM1 = 0.97, _Value0 = 1.0, _ValueP1 = 1.03,
+                            _ValueP2 = 1.05, _ValueP3 = 1.08 }
+                        return { { get_field = function(_, name) return v[name] end } }
+                    end
+                    -- (an array of plain numbers must never be read this way: its elements are not objects)
+                    assert(kind ~= "DifficultyRandomArray", "get_elements on an array of numbers")
+                    if not ELEMS[kind] then
+                        local t = {}
+                        for i = 1, 950 do t[i] = mock("elem") end
+                        ELEMS[kind] = t
+                    end
+                    return ELEMS[kind]
+                end
+            end
+            if k == "get_type_definition" then
+                return function() return sdk.find_type_definition(TYPE_OF[kind] or "via.render.Mesh") end
+            end
+            if k == "_Count" then return world.count or 2 end -- (world.count = 0: no monster on the map)
+            if k == "_Array" or k == "_EnemyListByCategory" or k == "_Character" then return mock(k) end
+            return function(_, ...) return dispatch(k, ...) end
+        end,
+        __tostring = function() return "mock<" .. kind .. ">" end,
+    })
+end
+
+local function typedef(name)
+    local td = {}
+    function td:get_full_name() return name end
+    function td:get_parent_type() return nil end
+    function td:get_method(sig)
+        local m = {}
+        function m:call(obj, ...)
+            local base = sig:match("^([%w_]+)")
+            if type(obj) == "table" and rawget(obj, "__methods") and obj.__methods[base] then
+                return obj.__methods[base](obj, ...)
+            end
+            if RET[base] then return RET[base](obj, ...) end
+            if base == "castRayImmediate" or base == "castRay" then return mock("rayresult") end
+            return mock(base)
+        end
+        function m:get_name() return sig end
+        function m:get_return_type() return typedef("System.Void") end
+        function m:get_param_types() return { typedef("System.Int32") } end
+        function m:get_param_names() return { "value" } end
+        function m:is_static() return false end
+        function m:get_num_params() return sig == "requestCreate" and 6 or 0 end
+        return m
+    end
+    function td:get_methods()
+        if name == "app.ColliderSwitcher" then
+            -- as in the type dump: [flag,] [group,] id, then four more arguments
+            local tail = { "System.Nullable`1<System.Boolean>", "app.Hit.HIT_ID_GROUP",
+                "System.Nullable`1<System.Single>", "System.Nullable`1<System.Single>" }
+            local out = { self:get_method("update") }
+            for _, head in ipairs({ { "System.Boolean", "System.UInt32" },
+                { "System.Boolean", "System.UInt32", "System.UInt32" },
+                { "System.UInt32" }, { "System.UInt32", "System.UInt32" } }) do
+                local m, types = self:get_method("activateAttack"), {}
+                for _, t in ipairs(head) do types[#types + 1] = typedef(t) end
+                for _, t in ipairs(tail) do types[#types + 1] = typedef(t) end
+                function m:get_param_types() return types end
+                out[#out + 1] = m
+            end
+            return out
+        end
+        return { self:get_method("doThing"), self:get_method("get_Thing"), self:get_method("get_Layer") }
+    end
+    function td:get_types_inheriting_from_this() return { typedef(name .. ".SubA"), typedef(name .. ".SubB") } end
+    function td:get_fields()
+        local out = {}
+        if FIELDS[name] and not world.no_table then
+            for i, f in ipairs(FIELDS[name]) do
+                out[i] = {
+                    get_name = function() return f[1] end,
+                    get_type = function() return typedef(f[2]) end,
+                    is_static = function() return false end,
+                }
+            end
+            return out
+        end
+        for i, n in ipairs(ENUM_NAMES) do
+            out[i] = {
+                get_name = function() return n end,
+                get_type = function() return typedef("System.Int32") end,
+                is_static = function() return true end,
+                get_data = function() return i end,
+            }
+        end
+        return out
+    end
+    return td
+end
+
+local hooks = {}
+local hook_lists = {} -- every hook of a method name, in the order they were made (overloads)
+local singletons = {}
+sdk = {
+    find_type_definition = function(name)
+        if name == "app.NoSuchType" then return nil end
+        return typedef(name)
+    end,
+    get_managed_singleton = function(name)
+        singletons[name] = singletons[name] or mock(name)
+        return singletons[name]
+    end,
+    PreHookResult = { CALL_ORIGINAL = 0, SKIP_ORIGINAL = 1 },
+    hook = function(m, pre, post)
+        assert(type(pre) == "function" and type(post) == "function", "hook needs two functions")
+        hooks[m:get_name()] = { pre = pre, post = post }
+        hook_lists[m:get_name()] = hook_lists[m:get_name()] or {}
+        table.insert(hook_lists[m:get_name()], { pre = pre, post = post, types = m:get_param_types() })
+    end,
+    to_int64 = function(x)
+        if type(x) == "number" then return x end
+        if type(x) == "table" then return x.__addr end
+        return 0
+    end,
+    to_managed_object = function(x)
+        if type(x) == "table" then return x end
+        return nil
+    end,
+    to_float = function(x)
+        if type(x) == "number" then return x end
+        error("not a float argument")
+    end,
+    get_native_singleton = function(name) return mock(name) end,
+    call_native_func = function(obj, td, sig, ...) return mock("scene") end,
+    typeof = function(name) return mock("typeof:" .. name) end,
+    create_resource = function(type_name, path)
+        assert(type(type_name) == "string" and type(path) == "string")
+        return {
+            add_ref = function(self) return self end,
+            create_holder = function(self, holder_type)
+                assert(holder_type == type_name .. "Holder", "wrong holder type " .. tostring(holder_type))
+                return mock(holder_type)
+            end,
+        }
+    end,
+    create_instance = function(name)
+        if name == "via.physics.BoxShape" then
+            local box = { __methods = { set_Box = function(self, obb) self.c, self.e = obb.__center, obb.__half end } }
+            function box:add_ref() return self end
+            function box:get_type_definition() return sdk.find_type_definition(name) end
+            function box:call(n)
+                if n == "get_Extent" then return self.e end
+                if n == "get_Box" then
+                    local c = self.c
+                    return { call = function(_, m) if m == "get_Position" then return c end end }
+                end
+            end
+            return box
+        end
+        return mock(name)
+    end,
+}
+
+local function check_json(v, path, seen)
+    local t = type(v)
+    if t == "nil" or t == "boolean" or t == "number" or t == "string" then return end
+    if t ~= "table" then error("not JSON-serialisable at " .. path .. ": " .. t) end
+    if getmetatable(v) then error("game object stored in JSON at " .. path) end
+    seen = seen or {}
+    if seen[v] then error("cycle at " .. path) end
+    seen[v] = true
+    for k, x in pairs(v) do
+        if type(k) ~= "string" and type(k) ~= "number" then error("bad key at " .. path) end
+        check_json(x, path .. "." .. tostring(k), seen)
+    end
+    seen[v] = nil
+end
+
+local function deep_copy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = deep_copy(x) end
+    return out
+end
+
+-- The files of the fight recorder are files in earnest here: what is written is a copy (the
+-- recorder goes on to change what it handed over), and it can be read again.
+local TRACE_DIR = "PracticeArena/trace/"
+json = {
+    dump_file = function(path, tbl)
+        check_json(tbl, path)
+        saved[#saved + 1] = path
+        saved_tables[path] = path:sub(1, #TRACE_DIR) == TRACE_DIR and deep_copy(tbl) or tbl
+        return true
+    end,
+    load_file = function(path)
+        if path:sub(1, #TRACE_DIR) == TRACE_DIR then return deep_copy(saved_tables[path]) end
+        return nil
+    end,
+}
+log = {
+    info = function(s) logs[#logs + 1] = s end,
+    error = function(s) logs[#logs + 1] = "LOGERROR " .. s end,
+}
+
+local click = false
+imgui = {
+    tree_node = function() return true end,
+    tree_pop = function() end,
+    text = function(s) assert(type(s) == "string", "imgui.text needs a string") end,
+    same_line = function() end,
+    button = function(label) assert(type(label) == "string"); return click end,
+    checkbox = function(label, v) assert(type(v) == "boolean", "checkbox value must be boolean"); return false, v end,
+    slider_int = function(label, v) assert(type(v) == "number"); return false, v end,
+    input_text = function(label, v) return false, v end,
+    slider_float = function(label, v) assert(type(v) == "number"); return false, v end,
+    combo = function(label, sel, values) assert(type(sel) == "number" and type(values) == "table"); return false, sel end,
+    get_display_size = function() return { x = 2560, y = 1440 } end,
+}
+
+fs = { glob = function(filter, modifier) return {} end }
+
+local notes_drawn = 0
+draw = {
+    world_to_screen = function(v) assert(type(v.x) == "number"); return { x = 1, y = 2 } end,
+    line = function(x1, y1, x2, y2, c) assert(type(x1) == "number" and type(c) == "number") end,
+    text = function(t, x, y, c)
+        assert(type(t) == "string" and type(x) == "number" and type(c) == "number")
+        notes_drawn = notes_drawn + 1
+    end,
+    filled_rect = function(x, y, w, h, c) assert(type(x) == "number" and type(h) == "number" and type(c) == "number") end,
+}
+
+local cb = { frame = {}, ui = {}, update = {}, reset = {}, save = {} }
+re = {
+    on_frame = function(f) cb.frame[#cb.frame + 1] = f end,
+    on_draw_ui = function(f) cb.ui[#cb.ui + 1] = f end,
+    on_pre_application_entry = function(name, f)
+        assert(name == "UpdateBehavior")
+        cb.update[#cb.update + 1] = f
+    end,
+    on_script_reset = function(f) cb.reset[#cb.reset + 1] = f end,
+    on_config_save = function(f) cb.save[#cb.save + 1] = f end,
+}
+local key_down = false
+reframework = { is_key_down = function(_, vk) return key_down end }
+
+local function run(list) for _, f in ipairs(list) do f() end end
+
+-- From here on a misspelt name must fail loudly instead of becoming a global.
+setmetatable(_G, {
+    __newindex = function(_, k) error("script writes the global '" .. tostring(k) .. "'", 2) end,
+    __index = function(_, k) error("script reads the undefined global '" .. tostring(k) .. "'", 2) end,
+})
+
+dofile(AUTORUN .. "/practice_arena.lua")
+
+run(cb.ui)                -- idle draw
+for _ = 1, 30 do run(cb.update); run(cb.frame) end
+
+-- The game spawns the quest monster: the watcher must learn from it.
+do
+    local spawn = require("practice_arena.spawn")
+    assert(spawn.hook_status == "watching", "spawn hook: " .. tostring(spawn.hook_status))
+    local h = hooks["requestCreate"]
+    assert(h, "requestCreate was not hooked")
+    assert(hooks["createMainTargetContext"] and hooks["requestChangeLayout"], "light hooks missing")
+    assert(spawn.boss_template == nil)
+    local rep0 = spawn.request(13, {})
+    assert(rep0.refused, "on a map without known spawn values a request must be refused")
+    -- in the arena the request data is put together from known values
+    local real_stage = RET.get_CurrentStage
+    RET.get_CurrentStage = function() return 2 end       -- "ST401" in this harness
+    assert(spawn.status_text():find("experimental", 1, true), "status: " .. spawn.status_text())
+    local repb = spawn.request(7, {})
+    assert(repb.ok and repb.built == true, "built request failed: " .. tostring(repb.refused or repb.error))
+    local t0 = spawn.boss_template
+    assert(t0 and t0.built and t0.sub == 1 and t0.sync == 1 and t0.ctx_id == 1572865 and t0.stage == "ST401")
+    assert(t0.entry.difficulty_from == "the monster on the map" and t0.entry.transform_from == "the monster on the map")
+    assert(#t0.entry.set >= 15, "too few values were set: " .. #t0.entry.set)
+    check_json(t0.entry, "built template")
+    -- no monster on the map: difficulty and transform come from the saved values
+    local enemy = require("practice_arena.enemy")
+    local real_bosses = enemy.bosses
+    enemy.bosses = function() return {} end
+    spawn.boss_template = nil
+    local okb, whyb = spawn.build_template()
+    assert(okb, "build without a monster failed: " .. tostring(whyb))
+    assert(spawn.boss_template.entry.difficulty_from == "saved values" and spawn.boss_template.entry.transform_from == "new")
+    enemy.bosses = real_bosses
+    -- switched off: refused again
+    spawn.boss_template = nil
+    spawn.allow_build = false
+    assert(spawn.request(7, {}).refused, "building must be refused when switched off")
+    spawn.allow_build = true
+    RET.get_CurrentStage = real_stage
+    local mgr = sdk.get_managed_singleton("app.EnemyManager")
+    local res = h.pre({ [1] = 0, [2] = mgr, [3] = 0, [4] = -77, [5] = mock("createarg"), [6] = 2, [7] = 0, [8] = mock("cb") })
+    assert(res == sdk.PreHookResult.CALL_ORIGINAL)
+    assert(hooks["requestChangeLayout"].pre({ 0, mgr, 1, 9, 0 }) == sdk.PreHookResult.CALL_ORIGINAL)
+    -- a call with an unexpected layout must be ignored, not crash
+    assert(h.pre({ [1] = 0, [2] = mock("other"), [3] = 0, [4] = 1, [5] = 5, [6] = 0, [7] = 0, [8] = 0 }) == 0)
+    run(cb.update)
+    local t = spawn.boss_template
+    assert(t and t.ctx_id == -77 and t.sub == 0 and t.sync == 2, "template not learned")
+    assert(t.enum == "EM0001_00_0", "template monster is " .. tostring(t.enum))
+    assert(#spawn.captures == 1 and spawn.captures[1].has_callback == true and spawn.captures[1].has_parent == false)
+    check_json(spawn.captures, "captures")
+    local rep = spawn.request(7, { pos = { x = 1, y = 2, z = 3 } })
+    assert(rep.ok and not rep.refused, "request failed: " .. tostring(rep.error or rep.refused))
+    for _, s in ipairs(rep.steps) do assert(s.ok, "spawn step failed: " .. s.name .. ": " .. tostring(s.note)) end
+    assert(#rep.steps == 3, "expected 3 steps, got " .. #rep.steps)
+    check_json(rep, "spawn report")
+    local done_ok
+    local clamped = 0
+    local job = spawn.make_replace_job(7, { tag = "harness", distance = 18,
+        ground_y = function() return 7.5 end, on_done = function(ok) done_ok = ok end,
+        clamp = function(pos) clamped = clamped + 1; pos.x = pos.x + 1; return true end })
+    for _ = 1, 5000 do if job() == nil then break end end
+    assert(done_ok == true, "replace job did not finish with a monster")
+    assert(clamped >= 2, "the spawn point was not checked against the arena's edge")
+
+    -- Variant: normal / tempered / arch-tempered. Here the game's values are NONE 16,
+    -- NORMAL 17, KING 18, and the quest's monster (so the spawn data too) is KING.
+    assert(enemy.tier_value("KING") == 18 and enemy.tier_value("BOGUS") == nil and enemy.tier_value(nil) == nil)
+    assert(select(2, enemy.tier_name(17)) == "tempered" and enemy.tier_name(99) == nil)
+    assert(spawn.tier_index("same") == 1 and spawn.tier_index("KING") == 4 and spawn.tier_index("x") == nil)
+    assert(#spawn.tier_labels == #spawn.TIERS)
+    LEGEND[spawn.boss_template.arg] = 18
+    world.tier = 18
+    local same = spawn.request(7, { tier = "same" })
+    assert(same.ok and same.tier == 18 and same.tier_key == "KING" and same.tier_asked == nil,
+        "an unchanged request must stay arch-tempered, it says " .. tostring(same.tier))
+    assert(#same.steps == 2, "an unchanged request has no variant step")
+    local plain = spawn.request(7, { tier = "NONE" })
+    assert(plain.ok and plain.tier == 16 and plain.tier_key == "NONE" and plain.tier_asked == "NONE",
+        "normal variant: the request says " .. tostring(plain.tier))
+    assert(#plain.steps == 3 and plain.steps[3].name == "variant" and plain.steps[3].ok)
+    assert(world.tier == 16, "the request the game got must say NONE, it said " .. tostring(world.tier))
+    -- ... on a copy: the spawn data itself still says what the quest's monster is
+    assert(spawn.request(7, {}).tier == 18 and world.tier == 18, "a variant request changed the spawn data")
+    local asked = world.requests
+    local bogus = spawn.request(7, { tier = "BOGUS" })
+    assert(bogus.refused and not bogus.ok and world.requests == asked, "an unknown variant must not reach the game")
+    check_json(plain, "variant request")
+    -- the job: asks for the tempered one, and reports what the monster itself says it is
+    local tier_done
+    local tier_job = spawn.make_replace_job(7, { tag = "harness_tier", tier = "NORMAL",
+        on_done = function(ok) tier_done = ok end })
+    for _ = 1, 5000 do if tier_job() == nil then break end end
+    assert(tier_done == true, "the variant job did not finish with a monster")
+    local trep = saved_tables["PracticeArena/spawn_harness_tier.json"]
+    assert(trep and trep.request.tier_asked == "NORMAL" and trep.request.tier == 17)
+    local about = trep.appeared.about
+    assert(about and about.tier == 17 and about.tier_key == "NORMAL" and about.tier_word == "tempered",
+        "the new monster must say it is tempered, it says " .. tostring(about and about.tier_key))
+    assert(about.rank_id == "d5a2b305-4244-4e85-b0b1b2b3b4b5b6b7", "difficulty row: " .. tostring(about.rank_id))
+    assert(about.role == 0 and about.hard == false)
+    assert(about.random and #about.random == 3 and about.random[2] == 2 and about.random[3] == -1, "the steps its strength floated by")
+    local str = about.strength
+    assert(str and str.health == 3.5 and str.attack == 7 and str.grade == 2 and str.reward_rank == 10 and str.row == 5,
+        "strength was not read")
+    assert(not trep.tier_mismatch and trep.message:find(", tempered)", 1, true), "message: " .. tostring(trep.message))
+    local line = enemy.about_text(about)
+    assert(line:find("variant: tempered", 1, true) and line:find("health rate 3.50, attack rate 7.00", 1, true)
+        and line:find("grade 2", 1, true), "menu line: " .. line)
+    assert(enemy.about_text(nil) == "variant: could not be read")
+    assert(enemy.about({ info = { get_Context = function() error("gone") end } }) == nil, "an unreadable monster gives nil")
+    -- the game does not do as asked: that must be said, not hidden
+    world.obey, world.tier = false, 18
+    local warned_before = 0
+    for _, l in ipairs(logs) do if l:find("WARNING - asked for the NONE variant", 1, true) then warned_before = warned_before + 1 end end
+    local deaf_job = spawn.make_replace_job(7, { tag = "harness_deaf", tier = "NONE" })
+    for _ = 1, 5000 do if deaf_job() == nil then break end end
+    local drep = saved_tables["PracticeArena/spawn_harness_deaf.json"]
+    assert(drep and drep.ok and drep.tier_mismatch == true and drep.appeared.about.tier_key == "KING",
+        "a monster of another variant than asked for was not reported")
+    local warned = 0
+    for _, l in ipairs(logs) do if l:find("WARNING - asked for the NONE variant", 1, true) then warned = warned + 1 end end
+    assert(warned == warned_before + 1, "no warning in the log for the wrong variant")
+    world.obey = true
+
+    -- Strength: the rows of the game's difficulty table, found and read once.
+    -- (the script has read it by itself by now, with the first monster on the map: once more, from scratch)
+    assert(spawn.strength and not spawn.strength.error, "the table was not read while a monster was on the map")
+    spawn.forget_strength()
+    assert(spawn.strength == nil and spawn.row_by_id("d5a2b305-4244-4e85-b0b1b2b3b4b5b6b7") == nil)
+    spawn.update_strength()
+    local stn = spawn.strength
+    assert(stn and not stn.error, "the table was not read: " .. tostring(stn and stn.error))
+    assert(#stn.rows == 10 and not stn.partial and stn.table_at == "EnemyManager._Setting._Global._Difficulty2",
+        "rows " .. #stn.rows .. ", table at " .. tostring(stn.table_at))
+    assert(#stn.ranks == 2 and stn.ranks[1].rank == 9 and stn.ranks[2].rank == 10,
+        "ranks: " .. #stn.ranks .. " first " .. tostring(stn.ranks[1] and stn.ranks[1].rank) .. " rows[1] rank "
+        .. tostring(stn.rows[1].rank) .. " grade " .. tostring(stn.rows[1].grade) .. " health " .. tostring(stn.rows[1].health))
+    assert(#spawn.rank_labels == 3 and spawn.rank_labels[1] == "As the quest's monster" and spawn.rank_labels[3] == "Rank 10")
+    local r5 = spawn.row_by_id("d5a2b305-4244-4e85-b0b1b2b3b4b5b6b7")
+    assert(r5 and r5.row == 5 and r5.rank == 10 and r5.grade == 2 and r5.health == 3.5 and r5.attack == 7, "row 5")
+    -- the choices of a rank: by health, the weakest first; rows with the same numbers are one choice
+    local ten = stn.ranks[2].rows
+    assert(#ten == 5 and ten[1].row == 9 and ten[2].row == 4 and ten[3] == r5 and ten[5].row == 7,
+        "choices of rank 10: " .. #ten .. ", first row " .. tostring(ten[1] and ten[1].row))
+    local gi, ri = spawn.place_of(r5)
+    assert(gi == 2 and ri == 3 and stn.ranks[2].labels[3] == "health 3.50   attack 7.00   grade 2   (row 5)",
+        "row 5 in the menu: " .. tostring(stn.ranks[2].labels[3]))
+    local r8 = spawn.row_by_id("d5a2b308-4244-4e85-b0b1b2b3b4b5b6b7")
+    local gi8, ri8 = spawn.place_of(r8)
+    assert(r8 and r8.rep == r5 and gi8 == 2 and ri8 == 3, "a row with the numbers of another one is that choice")
+    assert(spawn.nearest_in(2, 3.6) == r5 and spawn.nearest_in(2, 99).row == 7 and spawn.nearest_in(2, nil).row == 9
+        and spawn.nearest_in(7, 1) == nil, "the choice nearest in health")
+    local tfile = saved_tables["PracticeArena/difficulty_table.json"]
+    assert(tfile and #tfile.rows == 10 and tfile.rows[8].id == "d5a2b307-4244-4e85-b0b1b2b3b4b5b6b7"
+        and tfile.rows[9].same_as == 5 and tfile.rows[8].same_as == nil, "the table's file")
+    assert(stn.random_rates and #stn.random_rates == 1 and stn.random_rates[1][1] == 0.92 and stn.random_rates[1][4] == 1.0
+        and stn.random_rates[1][7] == 1.08 and stn.random_probs == nil and tfile.random_rates == stn.random_rates,
+        "the steps a monster's strength floats by")
+    -- a request for another row: on a copy, read back, and only rows that were read
+    RANKID[spawn.boss_template.arg] = guid_for(5)
+    world.row = 5
+    assert(spawn.template_row() == r5, "the row of the quest's monster")
+    local strong = spawn.request(7, { row = 7 })
+    assert(strong.ok and strong.row_asked == 7 and strong.row_id == "d5a2b307-4244-4e85-b0b1b2b3b4b5b6b7" and world.row == 7,
+        "strength: the game got row " .. tostring(world.row) .. " " .. tostring(strong.refused))
+    assert(strong.steps[#strong.steps].name == "strength" and strong.steps[#strong.steps].ok)
+    assert(spawn.request(7, {}).row_asked == nil and world.row == 5, "a strength request changed the spawn data")
+    asked = world.requests
+    assert(spawn.request(7, { row = 99 }).refused and world.requests == asked, "a row that was not read must not be asked for")
+    assert(spawn.tier_for("KING") == 18, "variant value: " .. tostring(spawn.tier_for("KING")))
+    assert(spawn.tier_for("same") == nil, "spawn data learned from the game: its variant is not known here")
+    for k in pairs(spawn.unit_hp) do spawn.unit_hp[k] = nil end
+    assert(spawn.estimate_hp(7, 18, 3.5) == nil, "no estimate before one of its kind was seen")
+    -- the job: stronger row, half again the health on top; the game takes the health back once
+    world.health_model, world.stable, world.reset_in = true, true, 6
+    local strong_done
+    local strong_job = spawn.make_replace_job(7, { tag = "harness_strong", tier = "KING", row = 6, health = 1.5,
+        on_done = function(ok) strong_done = ok end })
+    for _ = 1, 5000 do if strong_job() == nil then break end end
+    local srep = saved_tables["PracticeArena/spawn_harness_strong.json"]
+    assert(strong_done == true and srep and srep.request.row_asked == 6 and srep.appeared.about.strength.row == 6
+        and srep.appeared.about.strength.health == 4 and not srep.row_mismatch, "the job did not ask for row 6")
+    local sc = srep.appeared.scaled
+    assert(sc and sc.k == 1.5 and sc.from == 200 and sc.to == 300, "health multiplier: " .. tostring(sc and sc.to))
+    assert(sc.again == 1 and world.max_hp == 300 and world.reset_in == nil,
+        "health taken back by the game must be set again, once: " .. tostring(sc.again) .. " / " .. tostring(world.max_hp))
+    assert(world.hp == 150, "half health must stay half health, got " .. tostring(world.hp))
+    assert(srep.message:find("(HP 300, arch-tempered)", 1, true), "message: " .. tostring(srep.message))
+    -- what one of its kind had per 1.0 of health rate (before the multiplier): for the menu's estimate
+    assert(spawn.unit_hp["7:18"] == 50 and spawn.estimate_hp(7, 18, 3.5) == 175 and spawn.estimate_hp(7, 17, 3.5) == nil)
+    assert(saved_tables["PracticeArena/strength_seen.json"]["7:18"] == 50, "what was seen must be kept for the next session")
+    local with_hp = spawn.labels_for(2, 7, 18, 2)
+    assert(with_hp and #with_hp == 5 and with_hp[3] == "health 3.50   attack 7.00   grade 2   -> about 350 HP   (row 5)"
+        and spawn.labels_for(2, 7, 17, 2)[3] == stn.ranks[2].labels[3] and spawn.labels_for(9, 7, 18, 1) == nil,
+        "the menu's labels with health: " .. tostring(with_hp and with_hp[3]))
+    world.health_model, world.stable, world.items, world.max_hp, world.hp = nil, nil, nil, nil, nil
+    -- The strength may float: the request carries the range (0..3), on a copy.
+    local fl = spawn.request(7, { float = 3 })
+    assert(fl.ok and fl.float == 3 and fl.steps[#fl.steps].name == "float" and fl.steps[#fl.steps].ok and world.float == 3,
+        "float: the game got range " .. tostring(world.float))
+    assert(spawn.request(7, { float = 9 }).float == 3 and world.float == 3, "the range must stay within the game's four draws")
+    assert(spawn.request(7, { float = 0 }).float == nil and world.float == nil and spawn.request(7, {}).float == nil,
+        "no float asked for: the request is left as it is")
+    assert(#spawn.FLOATS == 4)
+    -- the job: a monster whose health was drawn says how it was drawn, and is not taken for what
+    -- one of its kind "has" (unit_hp stays at 50 a unit; row 6 = health rate 4, so 200 is the usual)
+    local float_job = spawn.make_replace_job(7, { tag = "harness_float", tier = "KING", row = 6, float = 2 })
+    for _ = 1, 5000 do if float_job() == nil then break end end
+    local frep = saved_tables["PracticeArena/spawn_harness_float.json"]
+    assert(frep and frep.ok and frep.request.float == 2 and frep.appeared.max_hp == 212, "the job did not ask for a float")
+    local fa = frep.appeared.float
+    assert(fa and fa.range == 2 and fa.usual == 200 and math.abs(fa.ratio - 1.06) < 1e-9, "what was drawn: " .. tostring(fa and fa.ratio))
+    assert(spawn.unit_hp["7:18"] == 50 and saved_tables["PracticeArena/strength_seen.json"]["7:18"] == 50,
+        "a monster whose health was drawn must not change what one of its kind has: " .. tostring(spawn.unit_hp["7:18"]))
+    world.float = nil
+    -- no multiplier: health is left alone
+    local plain_job = spawn.make_replace_job(7, { tag = "harness_plainhp", health = 1 })
+    for _ = 1, 5000 do if plain_job() == nil then break end end
+    assert(saved_tables["PracticeArena/spawn_harness_plainhp.json"].appeared.scaled == nil)
+    -- the game makes another row than asked for: said, not hidden
+    world.obey = false
+    local row_job = spawn.make_replace_job(7, { tag = "harness_row", row = 2 })
+    for _ = 1, 5000 do if row_job() == nil then break end end
+    local rrep = saved_tables["PracticeArena/spawn_harness_row.json"]
+    assert(rrep and rrep.ok and rrep.row_mismatch == true, "another row than asked for was not reported")
+    world.obey = true
+
+    -- A monster the game does not bring to this map (Zoh Shia in the arena, 2026-12-23): the game
+    -- takes the request and nothing ever appears. The job must give up soon, say so, remember it,
+    -- and hand back what it removed so that it can be brought back.
+    do
+        local logs_before = #logs
+        local real_wait = spawn.WAIT_SECONDS
+        spawn.WAIT_SECONDS = 0.05
+        world.stable, world.no_show = true, true
+        if not spawn.list then spawn.build_list() end
+        local done, got = nil, nil
+        local gone_job, ctl = spawn.make_replace_job(13, { tag = "harness_noshow", stage = "ST401", label = "Monster Seven",
+            on_done = function(ok, out) done, got = ok, out end })
+        assert(type(ctl) == "table" and not ctl.waiting() and not ctl.given_up())
+        local steps = 0
+        for _ = 1, 3000000 do
+            steps = steps + 1
+            if gone_job() == nil then break end
+        end
+        assert(done == false and got and got.no_show and not got.cancelled, "a monster that never comes: " .. tostring(done))
+        assert(got.message:find("Monster Seven did not appear within 0 s", 1, true), got.message)
+        assert(got.restore and got.restore.em_id ~= nil and got.restore.tier == "KING" and got.restore.row == world.row,
+            "what was removed must be handed back: " .. tostring(got.restore and got.restore.tier))
+        assert(spawn.last_result and spawn.last_result.ok == false and spawn.last_result.text:find("^FAILED %- "))
+        assert(saved_tables["PracticeArena/spawn_failed.json"]["ST401:" .. got.em] == true, "it must be remembered")
+        local marked = 0
+        for i, label in ipairs(spawn.list_labels("ST401")) do
+            if label:find("(did not appear on this map)", 1, true) then
+                marked = marked + 1
+                assert(spawn.list[i].enum == got.em)
+            end
+        end
+        assert(marked == 1 and not spawn.list_labels("ST999")[1]:find("did not appear"), "the mark in the list: " .. marked)
+        -- asked for something else while that one is being waited for: the waiting is given up
+        done, got = nil, nil
+        local wait_job, wctl = spawn.make_replace_job(13, { tag = "harness_cancel", stage = "ST401",
+            on_done = function(ok, out) done, got = ok, out end })
+        spawn.WAIT_SECONDS = 600
+        for _ = 1, 100000 do
+            if wctl.waiting() then break end
+            assert(wait_job() ~= nil, "it ended before it waited")
+        end
+        assert(wctl.waiting() and done == nil)
+        wctl.cancel("another monster was asked for")
+        assert(not wctl.waiting() and wctl.given_up())
+        assert(wait_job() == nil and done == false and got.cancelled and not got.no_show
+            and got.message:find("given up: another monster was asked for", 1, true), "giving the waiting up")
+        -- the quest puts its own monster there instead: that is not the monster that was asked for
+        spawn.WAIT_SECONDS = 600
+        world.no_show, world.own = nil, true
+        done, got = nil, nil
+        local own_job = spawn.make_replace_job(7, { tag = "harness_own", stage = "ST401",
+            on_done = function(ok, out) done, got = ok, out end })
+        for _ = 1, 100000 do if own_job() == nil then break end end
+        assert(done == false and got.other == "EM0001_00_0" and got.message:find("but the game brought EM0001_00_0 instead", 1, true),
+            "another monster than asked for: " .. tostring(got and got.message))
+        -- and when it does come after all, the mark goes
+        world.own = nil
+        done = nil
+        local back_job = spawn.make_replace_job(13, { tag = "harness_back", stage = "ST401", on_done = function(ok) done = ok end })
+        for _ = 1, 100000 do if back_job() == nil then break end end
+        assert(done == true and saved_tables["PracticeArena/spawn_failed.json"]["ST401:EM0001_00_0"] == nil
+            and not table.concat(spawn.list_labels("ST401"), "|"):find("did not appear"), "the mark must go when it appears")
+        spawn.WAIT_SECONDS = real_wait
+        world.stable, world.items = nil, nil
+        -- (these requests were meant to fail: not what the run counts as a failure)
+        for i = logs_before + 1, #logs do logs[i] = logs[i]:gsub("spawn FAILED:", "spawn failed, as the test wants:") end
+    end
+    -- the table itself is not found: only rows that are known to exist are read, without numbers
+    world.no_table = true
+    spawn.forget_strength()
+    spawn.update_strength()
+    stn = spawn.strength
+    assert(stn and not stn.error and stn.partial and stn.table_at == nil and #stn.rows == world.row + 1
+        and stn.rows[1].health == nil and stn.rows[1].rank == 9 and stn.note, "partial table: " .. tostring(stn and #stn.rows))
+    assert(stn.ranks[1].labels[1] == "grade 1   (row 0)", "label without numbers: " .. tostring(stn.ranks[1].labels[1]))
+    world.no_table = nil
+    -- row numbers that do not read back as themselves: nothing is ever asked for by number
+    world.bad_index = 0
+    spawn.forget_strength()
+    asked = world.requests
+    for _ = 1, 6 do spawn.update_strength() end
+    assert(spawn.strength and spawn.strength.error and #spawn.strength.rows == 0, "a table that cannot be trusted was used")
+    assert(spawn.request(7, { row = 3 }).refused and world.requests == asked)
+    world.bad_index = 1                   -- (row 0 reads back right, the others do not)
+    spawn.forget_strength()
+    for _ = 1, 6 do spawn.update_strength() end
+    assert(spawn.strength.error and #spawn.strength.rows == 0, "a table with one right row number was trusted")
+    world.bad_index = nil
+    spawn.forget_strength()
+    spawn.update_strength()
+    assert(spawn.strength and #spawn.strength.rows == 10)
+    logs[#logs + 1] = "harness: spawn watcher + replace job ok"
+end
+
+-- The outline of the arena's real floor.
+do
+    local bounds = require("practice_arena.bounds")
+    local b = bounds.get("ST401")
+    assert(b and #b.points > 20, "no outline for ST401")
+    assert(bounds.get("ST999") == nil)
+    local cx, cz = b.center.x, b.center.z
+    assert(bounds.inside(b, cx, cz) and not bounds.inside(b, cx + 500, cz))
+    local x, z, moved = bounds.clamp(b, cx + 500, cz, 8)
+    assert(moved and bounds.inside(b, x, z), "a far point must be brought inside")
+    assert(bounds.edge_distance(b, x, z) >= 7.9 and x > cx + 10, "clamped point: wrong distance from the edge")
+    local x2, z2, moved2 = bounds.clamp(b, cx, cz, 8)
+    assert(not moved2 and x2 == cx and z2 == cz, "a point inside must stay")
+    -- the monsters of the first in-game test appeared at their own start points, far outside
+    assert(not bounds.inside(b, -367.97, 170.36) and bounds.inside(b, -266.66, 176.63))
+    -- a slope next to the flat floor (south-west of the middle) now counts as arena
+    assert(bounds.inside(b, -340.0, 110.0), "the slope in the south-west must be inside the outline")
+
+    -- from a grid of cells to an outline: an L-shaped room with a pillar in it, plus a stray cell
+    local n = 12
+    local cells = {}
+    local function put(i, j) cells[j * n + i] = true end
+    for j = 2, 9 do for i = 2, 5 do put(i, j) end end       -- upright bar of the L, 4 x 8 cells
+    for j = 2, 4 do for i = 6, 9 do put(i, j) end end       -- foot of the L, 4 x 3 cells
+    cells[5 * n + 3] = nil                                  -- a pillar: must be closed
+    put(11, 11)                                             -- a stray cell far away: must be ignored
+    local pts = bounds.outline_from_cells(cells, n, 3 * n + 3, function(ci, cj) return ci * 2.0, cj * 2.0 end, 0.5)
+    assert(pts and #pts == 6, "L-shape: expected 6 corners, got " .. tostring(pts and #pts))
+    local shape = { center = { x = 7, z = 7 }, points = pts }
+    local sum = 0
+    for k = 1, #pts do
+        local p, q = pts[k], pts[k % #pts + 1]
+        sum = sum + p.x * q.z - q.x * p.z
+    end
+    assert(math.abs(math.abs(sum) / 2 - (32 + 12) * 4) < 1e-6, "L-shape area is wrong: " .. math.abs(sum) / 2)
+    assert(bounds.inside(shape, 7, 11) and bounds.inside(shape, 17, 7) and not bounds.inside(shape, 17, 15))
+    assert(bounds.outline_from_cells(cells, n, 0, function(ci, cj) return ci, cj end) == nil, "start outside must give nil")
+
+    -- measuring in the game: the game says "inside" for a 60 m x 40 m box around (10, 20)
+    local area = require("practice_arena.area")
+    RET.isInIndividualArea = function(_, holder, p, flag)
+        return (not flag) and math.abs(p.x - 10) <= 30 and math.abs(p.z - 20) <= 20
+    end
+    RET.isInEmSaftyZonePosition = function() return true end   -- "everywhere": not a usable answer
+    local got
+    local job = area.make_scan_job({ tag = "harness", stage = "ST401", holder = mock("holder"),
+        center = { x = 10, y = 5, z = 20 }, monster = { x = 12, z = 22 }, radius = 60, step = 2,
+        on_done = function(outline) got = outline end })
+    for _ = 1, 500 do if job() == nil then break end end
+    assert(got and area.last.chosen == "individual", "measurement not used: " .. tostring(area.last and area.last.counts))
+    local sx, sz = 0, 0
+    for _, p in ipairs(got.points) do sx, sz = math.max(sx, math.abs(p.x - 10)), math.max(sz, math.abs(p.z - 20)) end
+    assert(#got.points == 4 and math.abs(sx - 31) < 1e-6 and math.abs(sz - 21) < 1e-6,
+        "measured outline is wrong: " .. #got.points .. " points, " .. sx .. " x " .. sz)
+    assert(bounds.set_measured("ST401", got) and bounds.is_measured("ST401"))
+    assert(bounds.get("ST401") == got and bounds.inside(bounds.get("ST401"), 30, 30))
+    -- an answer that leaves the known arena floor outside (a monster's small territory...) is not used
+    got = "unset"
+    job = area.make_scan_job({ tag = "harness2", stage = "ST401", holder = mock("holder"),
+        center = { x = 10, y = 5, z = 20 }, radius = 60, step = 2, must_cover = bounds.core_points("ST401"),
+        on_done = function(outline) got = outline end })
+    for _ = 1, 500 do if job() == nil then break end end
+    assert(got == nil and area.last.chosen == nil, "an answer that misses the arena floor must be rejected")
+    assert(#bounds.core_points("ST401") > 20)
+    bounds.forget_measured("ST401")
+    assert(not bounds.is_measured("ST401") and bounds.get("ST401") == b, "the built-in outline must come back")
+    RET.isInIndividualArea, RET.isInEmSaftyZonePosition = nil, nil
+    logs[#logs + 1] = "harness: bounds ok"
+end
+
+-- Faint guard: a killing hit is trimmed to "health - 1", then the hunter is refilled.
+do
+    local revive = require("practice_arena.revive")
+    local player = require("practice_arena.player")
+    assert(revive.hook_status == "watching", "faint guard hook: " .. tostring(revive.hook_status))
+    local h = hooks["update(System.Single, System.Boolean)"]
+    assert(h, "cHunterHealth.update was not hooked")
+    local function fake_health(address, hp0)
+        local hp = hp0
+        local fields = { _RequestedTotalDamage = 0, _RequestedTotalDamageNoDie = 0, _RequestedTotalRedDamage = 0 }
+        local mgr = { call = function(_, n) if n == "get_Health" then return hp end end }
+        local obj = { __addr = address, fields = fields }
+        function obj:get_address() return self.__addr end
+        function obj:get_field(k)
+            if k == "<HealthMgr>k__BackingField" then return mgr end
+            return fields[k]
+        end
+        function obj:set_field(k, v) fields[k] = v end
+        function obj:call(n) if n == "get_IsDead" then return hp <= 0 end end
+        function obj:set_hp(v) hp = v end
+        return obj
+    end
+    local mine, other = fake_health(424242, 100), fake_health(515151, 100)
+    local real_health, real_heal = player.health, player.heal
+    local heals = 0
+    player.health = function() return mine end
+    player.heal = function() heals = heals + 1; mine:set_hp(200); return true end
+
+    local f = 30
+    local function tick(n) for _ = 1, n do f = f + 1; revive.update(f) end end
+    -- off: nothing is read or changed
+    revive.enabled = false
+    revive.update(f)
+    mine.fields._RequestedTotalDamage = 250
+    assert(h.pre({ 0, mine }) == sdk.PreHookResult.CALL_ORIGINAL)
+    assert(mine.fields._RequestedTotalDamage == 250 and #revive.samples == 0, "guard must do nothing while off")
+    -- on, survivable hit: recorded, not changed
+    revive.enabled = true
+    tick(1)
+    mine.fields._RequestedTotalDamage = 30
+    assert(h.pre({ 0, mine }) == sdk.PreHookResult.CALL_ORIGINAL)
+    assert(mine.fields._RequestedTotalDamage == 30 and revive.count == 0, "a survivable hit must stay as it is")
+    assert(#revive.samples == 1 and revive.samples[1].lethal == false)
+    mine:set_hp(70)
+    tick(1)
+    assert(revive.samples[1].health_after == 70, "sample must record the health after the hit")
+    -- another hunter is never touched
+    other.fields._RequestedTotalDamage = 999
+    h.pre({ 0, other })
+    assert(other.fields._RequestedTotalDamage == 999, "another hunter's damage was changed")
+    -- on, killing hit: trimmed so that 1 HP is left
+    mine.fields._RequestedTotalDamage = 250
+    h.pre({ 0, mine })
+    assert(mine.fields._RequestedTotalDamage == 69, "killing hit not trimmed: " .. tostring(mine.fields._RequestedTotalDamage))
+    mine:set_hp(1)
+    tick(1)
+    assert(revive.count == 1 and revive.last.damage == 250 and revive.flash > 0, "killing hit not counted")
+    -- a second hit before the refill: trimmed to nothing, still one "death"
+    mine.fields._RequestedTotalDamage = 40
+    h.pre({ 0, mine })
+    assert(mine.fields._RequestedTotalDamage == 0)
+    tick(40)
+    assert(revive.count == 1 and heals == 1, "expected one death and one refill, got " .. revive.count .. "/" .. heals)
+    -- the next killing hit counts again
+    mine.fields._RequestedTotalDamage = 500
+    h.pre({ 0, mine })
+    tick(40)
+    assert(revive.count == 2 and heals == 2)
+    -- a death that got through is noticed
+    mine:set_hp(0)
+    tick(12)
+    assert(revive.died_anyway == 1, "a faint that got through must be noticed")
+    mine:set_hp(200)
+    tick(12)
+    assert(type(revive.status_text()) == "string")
+    check_json(revive.describe(), "revive.json")
+    -- a broken object must not raise out of the hook
+    assert(h.pre({ 0, { __addr = 424242, get_field = function() error("boom") end } }) == 0)
+    assert(revive.hook_error ~= nil, "hook error not recorded")
+    revive.hook_error = nil
+    player.health, player.heal = real_health, real_heal
+    revive.enabled = false
+    logs[#logs + 1] = "harness: faint guard ok"
+end
+
+-- Move reader: learns when a move reaches the hunter, then counts down to it.
+do
+    local moves = require("practice_arena.moves")
+    local util = require("practice_arena.util")
+    local player = require("practice_arena.player")
+    local enemy = require("practice_arena.enemy")
+    local real = { clock = util.clock, chars = enemy.characters, character = player.character,
+        object = player.game_object, position = player.position, label_of = moves.label_of }
+    moves.label_of = function(id) return "Monster " .. tostring(id) end
+    -- (the tests below reach into the reader and change what it knows by hand: a recording of
+    -- that could not be played back. The fight that is recorded comes at the end.)
+    require("practice_arena.trace").stop("harness: the move reader tests begin")
+    local clock = 500.0
+    util.clock = function() return clock end
+
+    local function struct(a, b, ka, kb)
+        return { get_field = function(_, k)
+            if k == (ka or "_Category") then return a end
+            if k == (kb or "_Index") then return b end
+        end }
+    end
+    local st = { cat = 2, idx = 7, ncat = -1, nidx = -1, bank = 1, mot = 100, frame = 0, step = 1, dead = false }
+    local ctrl = { get_field = function(_, k)
+        if k == "_CurrentActionID" then return struct(st.cat, st.idx) end
+        if k == "_NextActionID" then return struct(st.ncat, st.nidx) end
+    end }
+    local layer = {
+        get_MotionBankID = function() return st.bank end,
+        get_MotionID = function() return st.mot end,
+        get_Frame = function() return st.frame end,
+    }
+    local names = { [5] = "app.cEm0099_00ActTailSwing", [6] = "cEm0099ActBite", [7] = "cEm0099ActWalk" }
+    local dict = {
+        getActionCategory = function() return 2 end,
+        get_field = function(_, k)
+            if k ~= "_ActionID" then return nil end
+            return { get_field = function() return { get_DataArray = function()
+                return { get_Item = function(_, i) return { get_field = function() return names[i] end } end }
+            end } end }
+        end,
+    }
+    local char = { __addr = 700700 }
+    function char:get_address() return self.__addr end
+    function char:get_Valid() return true end
+    function char:get_BaseActionController() return ctrl end
+    function char:get_MotionComponent() return { getLayer = function() return layer end } end
+    function char:get_CharaParamHolder()
+        return { get_ActionDictionary = function() return { get_field = function() return dict end } end }
+    end
+    -- the monster stands at the origin and looks along +z, except in two moves:
+    --   13 "lunge": it runs forward, 0.2 m per frame, a ball 2 m ahead of it all the way
+    --   14 "stab":  it turns toward where the hunter stood when the move began (frames 1..30),
+    --               then a ball 3 m ahead of it is on during frames 40..50
+    -- and it has a hurtbox and a ball that, in move 12, sweeps from its left to its right
+    -- during frames 40..60; in move 15 ("snap") a small ball crosses 12 m in front of it in ten
+    -- frames (30..40): much further between two samples of a recording than it is wide
+    local function pose()
+        if st.idx == 13 then return 0, st.frame * 0.2, 0 end
+        if st.idx == 14 then return 0, 0, (st.aim or 0) * math.min(st.frame, 30) / 30 end
+        return 0, 0, 0
+    end
+    function char:get_Pos()
+        local x, z = pose()
+        return vec(x, 0, z)
+    end
+    function char:get_AxisZ()
+        local _, _, yaw = pose()
+        return vec(math.sin(yaw), 0, math.cos(yaw))
+    end
+    local function user_data(name)
+        return { get_type_definition = function() return { get_full_name = function() return name end } end }
+    end
+    -- as in the real game: a collidable's own user data does not say "attack"; its request set does
+    -- ... its Enabled flag is always on and its set never looks registered: the attack is live in
+    -- the frames in which the monster asks its collider switcher for it (activateAttack)
+    local sweep_ball = {
+        __addr = 700910, get_address = function(self) return self.__addr end,
+        get_Enabled = function() return true end,
+        get_UserData = function() return user_data("via.physics.RequestSetColliderUserData") end,
+        get_TransformedShape = function()
+            return {
+                get_type_definition = function() return { get_name = function() return "SphereShape" end } end,
+                get_Center = function() return vec(-3 + (st.frame - 40) * 0.3, 1.0, 3) end,
+                get_Radius = function() return 1.0 end,
+            }
+        end,
+    }
+    local function ball(addr, centre, radius)
+        return {
+            __addr = addr, get_address = function(self) return self.__addr end,
+            get_Enabled = function() return true end,
+            get_UserData = function() return user_data("via.physics.RequestSetColliderUserData") end,
+            get_TransformedShape = function()
+                return {
+                    get_type_definition = function() return { get_name = function() return "SphereShape" end } end,
+                    get_Center = centre,
+                    get_Radius = function() return radius or 1.0 end,
+                }
+            end,
+        }
+    end
+    local lunge_ball = ball(700920, function()
+        local x, z = pose()
+        return vec(x, 1.0, z + 2)
+    end)
+    local stab_ball = ball(700930, function()
+        local x, z, yaw = pose()
+        return vec(x + 3 * math.sin(yaw), 1.0, z + 3 * math.cos(yaw))
+    end)
+    local snap_ball = ball(700940, function() return vec(-6 + (st.frame - 30) * 1.2, 1.0, 4) end, 0.4)
+    -- move 20 ("jab") strikes on its right in animation 970 and on its left in animation 971
+    local jab_ball = ball(700950, function() return vec(st.mot == 971 and -4 or 4, 1.0, 3) end)
+    local attack_balls = { sweep_ball, lunge_ball, stab_ball, snap_ball, jab_ball }
+    local hurtbox = { get_Enabled = function() return true end,
+        get_UserData = function() return user_data("app.col_user_data.ShapeParamEm0156") end }
+    function char:get_RequestSetCollider()
+        return {
+            getRequestSetGroupsCount = function() return 1 end,
+            getNumRequestSetsFromIndex = function() return 6 end,
+            getNumCollidablesFromIndex = function() return 1 end,
+            getCollidableFromIndex = function(_, g, set) return set == 0 and hurtbox or attack_balls[set] end,
+            getRequestSetUserDataFromIndex = function(_, g, set)
+                return user_data(set == 0 and "app.col_user_data.DamageParamEm" or "app.col_user_data.AttackParamEm")
+            end,
+            isRegisteredRequestSetFromIndex = function() return false end,
+            getRequestSetId = function(_, g, set) return 100 + set end, -- an id is not a place
+        }
+    end
+    local switcher = { __addr = 700900, get_address = function(self) return self.__addr end,
+        get_AttackResourceIndex = function() return 0 end,
+        get_field = function(_, k)
+            if k == "_AttackActivateRequest_Num" or k == "_AttackActivateRequest_NumPrev" then return 0 end
+            return nil
+        end }
+    function char:get_ColSwitcherComponent() return switcher end
+    -- the four overloads, by how their arguments start
+    local activate = {}
+    for _, h in ipairs(hook_lists["activateAttack"] or {}) do
+        local head = {}
+        for i = 1, #h.types - 4 do head[i] = h.types[i]:get_full_name():match("([%w]+)$") end
+        activate[table.concat(head, ",")] = h
+    end
+    local sweep_flag = nil -- nil: the plain overload; true / false: the overload with a leading flag
+    local hpos = vec(0, 0, 0)
+    local em_obj = { __addr = 700800, get_address = function(self) return self.__addr end }
+    local hst = { idx = 44 }
+    local hnames = { [44] = "cWp03Idle", [10] = "cWp03OverheadSlash", [20] = "cWp03MikiriSlash", [50] = "cHunterDodge" }
+    local stamina_obj = { __addr = 900400, get_address = function(self) return self.__addr end }
+    local status_obj = { __addr = 900300, get_address = function(self) return self.__addr end,
+        get_field = function() return stamina_obj end }
+    local hunter = { __addr = 900100, get_address = function(self) return self.__addr end,
+        get_WeaponType = function() return 3 end,
+        get_HunterStatus = function() return status_obj end,
+        get_BaseActionController = function()
+            return {
+                get_field = function() return struct(1, hst.idx) end,
+                get_CurrentAction = function()
+                    return { get_type_definition = function()
+                        return { get_name = function() return hnames[hst.idx] end,
+                            get_full_name = function() return hnames[hst.idx] end }
+                    end }
+                end,
+            }
+        end }
+    local hunter_obj = { __addr = 900200, get_address = function(self) return self.__addr end }
+    enemy.characters = function()
+        return { { info = { get_Pos = function() return vec(3, 0, 4) end }, char = char, obj = em_obj,
+            em_id = 99, id_name = "EM0099_00_0", dead = st.dead, angry = true } }
+    end
+    player.character = function() return hunter end
+    player.game_object = function() return hunter_obj end
+    player.position = function() return hpos end
+
+    local f = 3000
+    local function tick(n)
+        for _ = 1, n do
+            f = f + 1
+            clock = clock + 1 / 60
+            st.frame = st.frame + st.step
+            if st.idx == 12 and st.frame >= 40 and st.frame <= 60 then
+                if sweep_flag == nil then
+                    assert(activate["UInt32"].pre({ 0, switcher, 101 }) == sdk.PreHookResult.CALL_ORIGINAL)
+                else
+                    activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, sweep_flag and 1 or 0, 0, 101 })
+                end
+                -- somebody else's switcher, and a set that is not an attack of this monster
+                activate["UInt32,UInt32"].pre({ 0, { __addr = 5 }, 0, 101 })
+                activate["UInt32,UInt32"].pre({ 0, switcher, 0, 100 })
+            end
+            -- as in the game: the overload with the flag, the flag mostly off
+            if st.idx == 13 and st.frame >= 1 then
+                activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 1 and 1 or 0, 0, 102 })
+            end
+            if st.idx == 14 and st.frame >= 40 and st.frame <= 50 then
+                activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, 0, 0, 103 })
+            end
+            if st.idx == 15 and st.frame >= 30 and st.frame <= 40 then
+                activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 30 and 1 or 0, 0, 104 })
+            end
+            if st.idx == 20 and (st.mot == 970 or st.mot == 971) and st.frame >= 10 and st.frame <= 20 then
+                activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 10 and 1 or 0, 0, 105 })
+            end
+            moves.update(f)
+        end
+    end
+    local function start(idx, mot)
+        st.idx, st.mot, st.frame = idx, mot, 0
+        st.aim = math.atan(hpos.x, hpos.z) -- which way the hunter is, for the move that turns toward them
+    end
+    local function hit_from(owner)
+        return { call = function(_, n)
+            if n == "getActualAttackOwner" then return owner end
+            if n == "get_AttackIndex" then return struct(3, 12, "_Resource", "_Index") end
+        end }
+    end
+
+    local real_load = json.load_file
+    json.load_file = function(path)
+        if path == "PracticeArena/hitboxes_EM0099_00_0.json" then
+            return { version = 3, monster = "EM0099_00_0", moves = {
+                ["2/6"] = { n = 2, ok = 3, bad = 1, bursts = { { t = 1.0, dur = 0.2, ax = 0.5, az = 4 } },
+                    root = "0,0,0,0,1,0;0.5,0,1,0,1,0;1,0,2,0,1,0.5",
+                    samples = {
+                        { t = 1.0, mkey = "1:7", mf = 60, ids = "4n", s = "0,1,3,1;0,1,3,1,1,1,3;broken;1,2;0,x,3,1" },
+                        { t = 1.1, s = "" }, { t = 1.2 },
+                    } },
+                ["2/77"] = { n = 1, bursts = { { t = 0, dur = 1 } }, samples = { { t = 0, s = "0,1,3,1" } } },
+            } }
+        end
+        if path ~= "PracticeArena/moves_EM0099_00_0.json" then return nil end
+        return { version = 1, monster = "EM0099_00_0", moves = { ["2/6"] = { name = "Bite", starts = 9, pts = {
+            { t = 0.0, mkey = "1:9", mf = 2, n = 1 },                       -- landed at the change of moves
+            { t = 1.0, mkey = "1:7", mf = 60, n = 3 },                      -- the bite...
+            { t = 1.1, mkey = "1:7", mf = 66, n = 1 },                      -- ...whose hitbox stayed for
+            { t = 1.25, mkey = "1:7", mf = 75, n = 2 },                     -- a quarter of a second
+        }, hb = { v = 2, n = 2, bursts = { { t = 1.0, dur = 0.2 } }, samples = {
+            { t = 1.0, mkey = "1:7", mf = 60, shapes = { { 0, 1, 3, 1 }, { 0, 1, 3, 1, 1, 1, 3 }, { "broken" } } },
+            { t = 1.1, shapes = {} },
+        } } }, ["2/7"] = { name = "Walk", starts = 3, pts = {},
+            -- a recording from the time when every hitbox looked "on": must be thrown away
+            hb = { n = 1, bursts = { { t = 0.0, dur = 2.0 } }, samples = { { t = 0.0, shapes = { { 0, 1, 3, 1 } } } } } } } }
+    end
+    moves.enabled = true
+    moves.set_preset(1, 0.1)
+    moves.update(f)
+    local h_enter = hooks["doBaseActionEnter(ace.ACTION_ID)"]
+    local h_touch = hooks["evHit_DamagePreProcess(app.HitInfo)"]
+    local h_dmg = hooks["evHit_Damage(app.HitInfo)"]
+    assert(h_enter and h_touch and h_dmg and hooks["evHit_ShellDamagePreProcess(app.HitInfo)"], "move reader hooks missing")
+    assert(moves.hooks.touch == "watching" and moves.hooks.enter == "watching")
+
+    tick(12)                              -- walking
+    json.load_file = real_load
+    local bite = moves.books["EM0099_00_0"].moves["2/6"]
+    assert(bite and #bite.pts == 1, "an old file must be tidied: expected 1 hit point, got " .. (bite and #bite.pts or -1))
+    assert(bite.pts[1].n == 3 and math.abs(bite.pts[1].dur - 0.25) < 1e-6 and bite.pts[1].t == 1.0)
+    assert(bite.hb and bite.hb.n == 2 and #bite.hb.samples == 1 and #bite.hb.samples[1].shapes == 2,
+        "a saved hitbox recording must be read back, without its broken parts")
+    assert(bite.hb.ok == 3 and bite.hb.bad == 1 and #bite.hb.root == 3 and bite.hb.bursts[1].az == 4
+        and bite.hb.samples[1].ids == "4n" and bite.hb.samples[1].s == "0,1,3,1;0,1,3,1,1,1,3"
+        and bite.hb.samples[1].b == bite.hb.bursts[1] and math.abs(bite.hb.range - 4.16) < 0.05
+        and bite.hb.travel == 2, "what a recording carries: " .. tostring(bite.hb.range))
+    assert(moves.books["EM0099_00_0"].moves["2/7"].hb == nil and moves.books["EM0099_00_0"].dirty,
+        "a recording of the old kind (kept in the moves file) must be dropped and the file written anew")
+    assert(moves.books["EM0099_00_0"].moves["2/77"] == nil and moves.books["EM0099_00_0"].hb_dirty,
+        "a recording of a move nobody knows must go")
+    assert(moves.view and moves.view.name == "Walk", "current move not shown: " .. tostring(moves.view and moves.view.name))
+    assert(moves.view.known == false and moves.view.angry == true)
+    assert(moves.view.monster == "Monster 99", "monster label: " .. tostring(moves.view.monster))
+    moves.draw()                          -- an unknown move must draw too
+
+    -- first tail swing: the hit lands one second (60 frames) in
+    start(5, 300)
+    tick(60)
+    assert(moves.view.name == "TailSwing", "name clean-up: " .. tostring(moves.view.name))
+    assert(h_touch.pre({ 0, hunter, hit_from(em_obj) }) == sdk.PreHookResult.CALL_ORIGINAL)
+    assert(h_touch.post(3) == 3)
+    assert(h_dmg.pre({ 0, hunter, hit_from(em_obj) }) == sdk.PreHookResult.CALL_ORIGINAL)
+    -- somebody else being hit is none of our business
+    h_dmg.pre({ 0, { __addr = 123 }, hit_from(em_obj) })
+    tick(1)
+    local book = moves.books["EM0099_00_0"]
+    local mv = book and book.moves["2/5"]
+    assert(mv and #mv.pts == 1, "the hit was not learned")
+    assert(mv.pts[1].n == 1, "touch + damage of one hit must count once, got " .. mv.pts[1].n)
+    assert(mv.pts[1].mkey == "1:300" and math.abs(mv.pts[1].mf - 60) < 1.5 and math.abs(mv.pts[1].t - 1.0) < 0.05,
+        "hit point is wrong")
+    assert(moves.events[1].result == 3 and moves.events[1].attack == "3/12" and moves.events[1].player == "1/44")
+    assert(moves.stats.touches == 1 and moves.stats.damages == 1 and moves.stats.learned == 1)
+
+    -- second tail swing: half a second in, the hit must be announced half a second ahead
+    start(7, 100); tick(30)
+    start(5, 300); tick(30)
+    local v = moves.view
+    assert(v.known and #v.hits == 1, "learned hit not announced")
+    assert(math.abs((v.hits[1].at - clock) - 0.5) < 0.06, "countdown is off: " .. tostring(v.hits[1].at - clock))
+    moves.draw()
+    tick(24)                              -- 0.1 s before the hit: the cue must be due
+    assert(math.abs((moves.view.hits[1].at - clock) - 0.1) < 0.06)
+    moves.draw()
+
+    -- an enraged (twice as fast) monster: the countdown follows the animation, not the clock
+    start(7, 100); tick(30)
+    st.step = 2
+    start(5, 300); tick(15)               -- animation frame 30 after a quarter of a second
+    local eta = moves.view.hits[1].at - clock
+    assert(eta > 0.2 and eta < 0.4, "fast monster: expected about 0.25 s, got " .. tostring(eta))
+    tick(15)
+    h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+    tick(1)
+    assert(#mv.pts == 1 and mv.pts[1].n == 2, "same hit point must be confirmed, not doubled")
+    st.step = 1
+
+    -- the same move twice in a row is noticed through the hook
+    local before = mv.starts
+    tick(20)
+    h_enter.pre({ 0, char, 0 })
+    st.frame = 0
+    tick(2)
+    assert(mv.starts == before + 1 and moves.stats.reentries == 1, "repeated move not noticed")
+
+    -- an attack made of two moves: a one-second charge, then the shot that hits 0.2 s in
+    names[8], names[9], names[11] = "cEm0099ActCharge", "cEm0099ActToChargeShot", "cEm0099ActBeam"
+    start(7, 100); tick(20)
+    start(8, 400); tick(60)
+    start(9, 401); tick(12)
+    h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(0)
+    tick(30)
+    start(7, 100); tick(20)
+    start(8, 400); tick(6)                -- the next charge has only just begun
+    v = moves.view
+    assert(v.name == "Charge" and #v.hits == 1 and v.hits[1].chained,
+        "the hit of the follow-up move must be on the timeline during the charge")
+    assert(math.abs((v.hits[1].at - clock) - 1.1) < 0.08, "charge countdown: " .. tostring(v.hits[1].at - clock))
+    assert(v.next_name and v.next_name:find("ToChargeShot", 1, true), "follow-up: " .. tostring(v.next_name))
+    tick(54)
+    start(9, 401); tick(6)
+    v = moves.view
+    assert(v.name == "ToChargeShot" and #v.hits >= 1 and not v.hits[1].chained,
+        "shot: " .. tostring(v.name) .. " hits " .. #v.hits .. " chained " .. tostring(v.hits[1] and v.hits[1].chained))
+    assert(math.abs((v.hits[1].at - clock) - 0.1) < 0.05, "shot countdown: " .. tostring(v.hits[1].at - clock))
+    moves.draw()
+    -- a hitbox that stays on the hunter for half a second is one hit with a length
+    start(7, 100); tick(20)
+    start(11, 500); tick(30)
+    for _ = 1, 30 do
+        h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(2)
+        tick(1)
+    end
+    local beam = book.moves["2/11"]
+    assert(beam and #beam.pts == 1, "a lasting hit must be one hit point, got " .. (beam and #beam.pts or -1))
+    assert(beam.pts[1].dur > 0.4 and beam.pts[1].dur < 0.55, "length of the lasting hit: " .. tostring(beam.pts[1].dur))
+    start(7, 100); tick(80)
+    -- learning by watching: the sweep runs once while I stand far away - nothing hits me
+    names[12] = "cEm0099ActSweep"
+    hpos = vec(50, 0, 50)
+    start(12, 600); tick(80)
+    start(7, 100); tick(5)
+    local sweep = book.moves["2/12"]
+    assert(sweep and sweep.hb and #sweep.pts == 0, "the sweep must be learned from its hitboxes alone")
+    local hbmod = require("practice_arena.hitbox")
+    local hbs = hbmod.stats
+    assert(hbs.attack == 5 and hbs.collidables == 6 and hbs.found_by["set user data"] == 5,
+        "the attack hitboxes must be recognised through their request sets")
+    assert(moves.hooks.activate == "watching" and hbmod.hooked == 4, "all four activateAttack overloads must be hooked")
+    assert(hbs.activate["id"].calls == 21 and hbs.live_max == 1 and hbs.unknown_requests == 21,
+        "requests: " .. hbs.activate["id"].calls .. " live " .. hbs.live_max .. " unknown " .. hbs.unknown_requests)
+    assert(hbs.ids_sample[1] == "group 0, place 1, id 101", "set ids: " .. tostring(hbs.ids_sample[1]))
+    assert(#sweep.hb.bursts == 1 and math.abs(sweep.hb.bursts[1].t - 39 / 60) < 0.05
+        and math.abs(sweep.hb.bursts[1].dur - 20 / 60) < 0.05, "hitbox burst is wrong")
+    -- every other frame is kept, as text; nothing here was aimed at the far-away hunter
+    assert(#sweep.hb.samples == 11 and math.abs(sweep.hb.samples[1].shapes[1][1] + 3) < 0.01
+        and sweep.hb.samples[1].s == "-3,1,3,1" and sweep.hb.samples[1].ids == "101y" and sweep.hb.samples[1].h == nil,
+        "hitbox samples are wrong: " .. #sweep.hb.samples .. " " .. tostring(sweep.hb.samples[1].s))
+    assert(#sweep.hb.root >= 20 and sweep.hb.travel == 0 and sweep.hb.bursts[1].ax == nil and sweep.aim == nil,
+        "the sweep stands still and aims at nobody")
+    -- the timing depends on where I stand: on its left the ball arrives at once, on its right 0.2 s later
+    start(12, 600); tick(10)
+    hpos = vec(-2, 0, 3); tick(1)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].reach and not v.hits[1].info, "left of the monster: the sweep must reach me")
+    local eta_left = v.hits[1].at - clock
+    assert(math.abs(eta_left - 29 / 60) < 0.05, "left: expected about 0.48 s, got " .. tostring(eta_left))
+    hpos = vec(2, 0, 3); tick(1)
+    local eta_right = moves.view.hits[1].at - clock
+    assert(moves.view.hits[1].reach and eta_right > eta_left + 0.12 and eta_right < eta_left + 0.25,
+        "right: the sweep must arrive later than on the left, got " .. tostring(eta_right) .. " vs " .. tostring(eta_left))
+    -- out of its reach: a faint mark for when the hitbox is on, but no cue to dodge
+    hpos = vec(30, 0, 3); tick(1)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].info and not v.hits[1].reach, "out of reach: information only")
+    local due, wait = moves.lane_state(v.lanes[1], v.hits, clock)
+    assert(due == false and wait == nil, "no dodge cue for a hitbox that does not reach me")
+    moves.draw()
+    hpos = vec(0, 0, 0)
+    start(7, 100); tick(80)
+    -- the reader checks itself against real hits: a touch names the collidable that did it
+    local function touch_by(col)
+        local hit = hit_from(em_obj)
+        local base = hit.call
+        hit.call = function(self, n)
+            if n == "get_AttackCollidable" then return col end
+            return base(self, n)
+        end
+        h_touch.pre({ 0, hunter, hit }); h_touch.post(2)
+    end
+    local truth = hbs.truth
+    local touches0 = truth.touches
+    start(12, 600); tick(45)              -- the sweep is on: its set was asked for in this frame
+    touch_by(sweep_ball)
+    assert(truth.live == 1 and truth.silent == 0, "a touch by a live set must count as live")
+    touch_by({ __addr = 31337, get_address = function(self) return self.__addr end })
+    assert(truth.unknown == 1, "a touch by a foreign collidable (a projectile) is unknown")
+    start(7, 100); tick(40)
+    touch_by(sweep_ball)                  -- nothing asked for it: the rule missed this one
+    assert(truth.silent == 1 and truth.silent_sample[1] == "group 0, place 1, id 101", "a missed touch must be noted")
+    assert(truth.touches > touches0 + 2, "touches must be counted")
+    -- that run of the sweep was cut short (5 frames of hitbox): it must not replace the whole one
+    assert(sweep.hb.n == 1 and #sweep.hb.samples == 11, "a cut-short run must not replace a whole recording")
+    -- the overload the monsters really use starts with a flag: a call counts whatever the flag says
+    sweep_flag = false
+    local recs = moves.stats.recordings
+    start(12, 600); tick(80)
+    start(7, 100); tick(5)
+    assert(moves.stats.recordings == recs + 1 and hbs.activate["flag, group, id"].no == 21 and truth.false_only == 0,
+        "flag off: live all the same")
+    assert(sweep.hb.n == 2 and sweep.hb.samples[1].ids == "101n", "a second whole run replaces the first, once")
+    sweep_flag = true
+    start(12, 600); tick(80)
+    start(7, 100); tick(5)
+    assert(hbs.activate["flag, group, id"].yes == 21 and moves.stats.recordings == recs + 2
+        and sweep.hb.n == 2 and sweep.hb.samples[1].ids == "101n", "flag on: live; the recording we have stays")
+    sweep_flag = nil
+    start(7, 100); tick(80)
+
+    -- an attack that carries the monster along: it runs 12 m forward, a ball 2 m ahead of it
+    names[13] = "cEm0099ActLunge"
+    hpos = vec(30, 0, 0)                  -- I watch from the side
+    start(13, 700); tick(60)
+    start(7, 100); tick(5)
+    local lunge = book.moves["2/13"]
+    assert(lunge and lunge.hb and #lunge.hb.root >= 15 and lunge.hb.travel > 10 and lunge.hb.bursts[1].ax == nil,
+        "the monster's own path must be in the recording")
+    assert(#lunge.hb.samples >= 25 and #lunge.hb.samples <= 48 and lunge.hb.samples[1].ids == "102y"
+        and lunge.hb.samples[2].ids == "102n", "samples of the lunge: " .. #lunge.hb.samples)
+    -- now I stand 10 m ahead of where it starts: the ball arrives when it has run 6.6 m (frame 33)
+    hpos = vec(0, 0, 10)
+    start(13, 700); tick(6)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].reach, "the lunge must reach me although I am far from where it starts")
+    local eta_lunge = v.hits[1].at - clock
+    assert(math.abs(eta_lunge - 27 / 60) < 0.06, "the lunge arrives in about 0.45 s, got " .. tostring(eta_lunge))
+    -- the hit comes when foretold: the recording is confirmed
+    local geo = moves.stats.geo
+    local geo_n, geo_ok, geo_late = geo.n, geo.ok, geo.late
+    tick(27)
+    touch_by(lunge_ball); tick(1)
+    assert(geo.n == geo_n + 1 and geo.ok == geo_ok + 1 and lunge.hb.ok == 1 and lunge.hb.bad == 0,
+        "a hit at the foretold moment must confirm the recording: " .. tostring(geo.errs[#geo.errs]))
+    assert(#lunge.pts == 1 and lunge.pts[1].src == "body", "the hit is one of the monster's own body")
+    tick(30)
+    start(7, 100); tick(5)
+    -- that run came close to me: where I was for the monster is where this move wants its victim
+    assert(lunge.hb.n == 2 and lunge.hb.bursts[1].ax and math.abs(lunge.hb.bursts[1].ax) < 0.1
+        and math.abs(lunge.hb.bursts[1].az - 9.8) < 0.3, "aim of the lunge")
+    -- a hit long before the foretold moment: the recording was wrong
+    start(13, 700); tick(10)
+    touch_by(lunge_ball); tick(1)
+    assert(geo.late == geo_late + 1 and lunge.hb.bad == 1, "a hit at another moment counts against the recording: "
+        .. tostring(geo.errs[#geo.errs]))
+    tick(50)
+    start(7, 100); tick(5)
+    -- off to its side the ball never comes to me: the hit I once took is not announced while the
+    -- attack is under way (the recording knows better), only that hitboxes are on
+    hpos = vec(-8, 0, 5)
+    start(13, 700); tick(6)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].info and not v.hits[1].reach, "beside the lunge: information only, got " .. #v.hits)
+    tick(54)
+    start(7, 100); tick(5)
+    -- I stood somewhere else and the monster did not turn after me: this move does not track
+    assert(lunge.aim and lunge.aim.n >= 1 and lunge.aim.g == 0, "the lunge does not turn toward me")
+
+    -- a move that turns toward its victim while it winds up, then stabs 3 m ahead (frames 40..50)
+    names[14] = "cEm0099ActStab"
+    hpos = vec(3, 0, 3)                   -- half right of it: it turns 45 degrees, the stab lands on me
+    start(14, 800); tick(60)
+    start(7, 100); tick(5)
+    local stab = book.moves["2/14"]
+    assert(stab and stab.hb and stab.hb.bursts[1].ax and math.abs(stab.hb.bursts[1].ax) < 0.3
+        and math.abs(stab.hb.bursts[1].az - 4.24) < 0.3, "the stab was aimed at me")
+    -- next time I stand half LEFT of it. It has only begun to turn: replaying the recorded turn
+    -- (to the right) would aim the stab away from me - it must be announced all the same, in time
+    hpos = vec(-3, 0, 3)
+    start(14, 800); tick(5)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].reach,
+        "winding up: the stab must be announced before the monster has turned to me, got " .. #v.hits
+        .. " info " .. tostring(v.hits[1] and v.hits[1].info))
+    local eta_stab = v.hits[1].at - clock
+    assert(math.abs(eta_stab - 35 / 60) < 0.06, "the stab comes in about 0.58 s, got " .. tostring(eta_stab))
+    due, wait = moves.lane_state(v.lanes[1], v.hits, clock)
+    assert(due == false and wait and wait > 0.3, "the cue must come with time to spare, not at the last moment")
+    tick(35)
+    touch_by(stab_ball); tick(1)          -- it lands
+    assert(stab.hb.ok == 1 and #stab.pts == 1, "the stab landed when foretold: " .. tostring(geo.errs[#geo.errs]))
+    tick(20)
+    start(7, 100); tick(5)
+    assert(stab.aim and stab.aim.n == 1 and stab.aim.g > 0.9, "the stab turns toward me: " .. tostring(stab.aim and stab.aim.g))
+    -- measured shares are noisy (I move while it turns): 0.6 is a move that follows me. The kept
+    -- recording is of a stab to the half left; I stand half right and it has only begun to turn
+    local kept_aim = stab.aim
+    stab.aim = { g = 0.6, n = 5 }
+    hpos = vec(3, 0, 3)
+    start(14, 800); tick(5)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].reach, "a share of 0.6 must count as turning toward me, got " .. #v.hits
+        .. " info " .. tostring(v.hits[1] and v.hits[1].info))
+    tick(60)
+    start(7, 100); tick(5)
+    -- seen several times over NOT to turn after me: then the recorded stab is replayed as it was
+    -- (to the half left, past me) and what is left is the hit I once took
+    stab.aim = { g = 0.1, n = 5 }
+    start(14, 800); tick(5)
+    for _, h in ipairs(moves.view.hits) do assert(not h.reach, "a move that does not turn must not be turned") end
+    tick(60)
+    start(7, 100); tick(5)
+    stab.aim = kept_aim
+    -- a recording that was not aimed at anybody cannot tell where the stab will go while the
+    -- monster still turns: then the hit I once took is announced (and not at the last moment)
+    stab.hb.bursts[1].ax, stab.hb.bursts[1].az = nil, nil
+    hpos = vec(3, 0, -3)
+    start(14, 800); tick(5)
+    v = moves.view
+    local learned_hit, faint = nil, nil
+    for _, h in ipairs(v.hits) do
+        if h.info then faint = h elseif not h.reach then learned_hit = h end
+    end
+    assert(#v.hits == 2 and faint and learned_hit and math.abs((learned_hit.at - clock) - 35 / 60) < 0.06,
+        "winding up, nothing known about the aim: the learned hit must be shown")
+    -- far away from all of it: nothing to dodge
+    hpos = vec(60, 0, -60)
+    tick(1)
+    for _, h in ipairs(moves.view.hits) do assert(h.info, "far away: information only") end
+    tick(60)
+    hpos = vec(0, 0, 0)
+    start(7, 100); tick(80)
+
+    -- a hitbox that is faster than the recording is fine-grained: between two samples the small ball
+    -- goes 2.4 m. I stand in such a gap - it passes over me and must be foretold all the same
+    names[15] = "cEm0099ActSnap"
+    hpos = vec(50, 0, 50)
+    start(15, 900); tick(60)
+    start(7, 100); tick(5)
+    local snap = book.moves["2/15"]
+    assert(snap and snap.hb and #snap.hb.samples >= 5, "the snap was not recorded")
+    local s3, s4 = snap.hb.samples[3], snap.hb.samples[4]
+    assert(s4.link == s3 and s4.far > 2 and #s4.moved == 1 and snap.hb.samples[1].link == nil,
+        "samples of one movement must be joined: " .. tostring(s4.far))
+    local gap_x = (s3.shapes[1][1] + s4.shapes[1][1]) / 2
+    assert(math.abs(s3.shapes[1][1] - gap_x) > 1.0, "the test needs a gap between two samples")
+    hpos = vec(gap_x, 0, 4)
+    start(15, 900); tick(5)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].reach, "between two samples: the ball passes over me, got " .. #v.hits
+        .. " info " .. tostring(v.hits[1] and v.hits[1].info))
+    local cross = math.floor(30 + (gap_x + 6) / 1.2 + 0.5) -- the frame in which the ball is on me
+    local eta_snap = v.hits[1].at - clock
+    assert(math.abs(eta_snap - (cross - 5) / 60) < 0.04, "the snap comes at frame " .. cross .. ", got " .. tostring(eta_snap))
+    -- the cue check: how long before a real hit was the cue up? Here: since the move began
+    local cue = moves.stats.cue
+    local c_hits, c_early = cue.hits, cue.early
+    tick(cross - 5)
+    touch_by(snap_ball); tick(1)
+    local last = cue.log[#cue.log]
+    assert(cue.hits == c_hits + 1 and cue.early == c_early + 1 and last.what == "early" and last.src == "recording",
+        "the hit was announced in time: " .. tostring(last and last.what) .. " " .. tostring(last and last.lead))
+    assert(last.name == snap.name and math.abs(last.lead - (cross - 1) / 60) < 0.05 and math.abs(last.err) < 0.06
+        and last.body == true and cue.moves[snap.name].early == 1, "cue check entry: lead " .. tostring(last.lead)
+        .. " err " .. tostring(last.err))
+    assert(moves.cue_note and not moves.cue_note.bad and moves.cue_note.text:find("before this hit", 1, true),
+        "the cue check must say so on screen")
+    assert(#snap.pts == 1 and snap.pts[1].src == "body", "the snap hit me with its own body")
+    moves.draw()
+    tick(30)
+    start(7, 100); tick(5)
+    -- hit where the timeline said "does not reach me": no cue at all, and that is said
+    snap.pts[1].src = nil                 -- (a point from an older file: the next hit says what it was)
+    hpos = vec(gap_x, 0, 20)
+    start(15, 900); tick(cross - 1)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].info, "far behind the ball's way: a faint mark only, got " .. #v.hits)
+    local c_none, c_faint = cue.none, cue.faint
+    touch_by(snap_ball); tick(1)
+    last = cue.log[#cue.log]
+    assert(cue.none == c_none + 1 and cue.faint == c_faint + 1 and last.faint and last.lead == 0,
+        "a hit without a cue must be counted: " .. tostring(last.what))
+    assert(moves.cue_note.bad and moves.cue_note.text:find("NO CUE", 1, true), "... and said on screen")
+    assert(snap.pts[1].src == "body", "an old point learns what hit me")
+    tick(30)
+    start(7, 100); tick(5)
+    -- a cue that stays up to its moment while nothing touches me is a false alarm
+    hpos = vec(gap_x, 0, 4)
+    local c_false, c_all = cue.false_recording, cue.hits
+    start(15, 900); tick(60)
+    start(7, 100); tick(40)
+    last = cue.false_log[#cue.false_log]
+    assert(cue.false_recording == c_false + 1 and cue.hits == c_all and last.what == "false alarm"
+        and cue.moves[snap.name].false_alarm == 1, "a cue for nothing must be counted: " .. tostring(last.what))
+    hpos = vec(0, 0, 0)
+    start(7, 100); tick(80)
+
+    -- a charge that is held for a different time on every run: when the follow-up starts cannot be
+    -- foretold. Its hit is on the timeline all the same - as a loose mark: no green, no "NOW"
+    names[16], names[17] = "cEm0099ActHold", "cEm0099ActToHoldSlam"
+    local function hold_run(frames)
+        start(7, 100); tick(10)
+        start(16, 950); tick(frames)
+        start(17, 951); tick(12)
+        h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(0)
+        tick(30)
+    end
+    hold_run(40); hold_run(100); hold_run(40); hold_run(100)
+    local hold_link = book.moves["2/16"].next["2/17"]
+    assert(hold_link.n == 4 and hold_link.dev > 0.35 and hold_link.m["1:950"].n == 4
+        and hold_link.m["1:950"].dev > 20, "the hold varies: " .. tostring(hold_link.dev))
+    start(7, 100); tick(10)
+    start(16, 950); tick(10)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].chained and v.hits[1].loose and not v.hits[1].info,
+        "the hit behind a charge of unknown length must be on the timeline as a loose mark, got " .. #v.hits)
+    assert(v.next_name:find("when varies", 1, true), "... and the title says so: " .. tostring(v.next_name))
+    due, wait = moves.lane_state(v.lanes[1], v.hits, clock)
+    assert(due == false and wait == nil, "a loose mark is no cue to press anything")
+    moves.draw()
+    -- the cue check counts that as a warning: the cue itself can only come when the slam starts
+    local c_fast, c_warned = cue.fast, cue.warned
+    tick(30)
+    start(17, 951); tick(12)
+    h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(0)
+    tick(1)
+    last = cue.log[#cue.log]
+    assert(cue.fast == c_fast + 1 and cue.warned == c_warned + 1 and last.what == "fast" and last.warned > 0.5
+        and moves.cue_note.text:find("warned", 1, true), "warned in time: " .. tostring(last.what) .. " "
+        .. tostring(last.warned))
+    tick(30)
+    -- the same, but the long version of the charge has an animation of its own: by the animation
+    -- that is playing, the start of the follow-up is known after all
+    names[18], names[19] = "cEm0099ActWind", "cEm0099ActToWindSlam"
+    local function wind_run(long)
+        start(7, 100); tick(10)
+        start(18, 960); tick(40)
+        if long then
+            st.mot, st.frame = 961, 0
+            tick(60)
+        end
+        start(19, 962); tick(12)
+        h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(0)
+        tick(30)
+    end
+    wind_run(false); wind_run(true); wind_run(false); wind_run(true)
+    local wind_link = book.moves["2/18"].next["2/19"]
+    assert(wind_link.dev > 0.35 and wind_link.m["1:960"].n == 2 and math.abs(wind_link.m["1:960"].f - 40) < 1.5
+        and wind_link.m["1:961"].n == 2 and math.abs(wind_link.m["1:961"].f - 60) < 1.5, "link timing by animation")
+    start(7, 100); tick(10)
+    start(18, 960); tick(10)
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].chained and not v.hits[1].loose, "by its animation the follow-up is foretold")
+    assert(math.abs((v.hits[1].at - clock) - (30 / 60 + 0.2)) < 0.08, "short version: " .. tostring(v.hits[1].at - clock))
+    tick(30)
+    st.mot, st.frame = 961, 0             -- it is the long version
+    tick(10)
+    v = moves.view
+    assert(#v.hits == 1 and not v.hits[1].loose and math.abs((v.hits[1].at - clock) - (50 / 60 + 0.2)) < 0.08,
+        "long version: " .. tostring(v.hits[1] and (v.hits[1].at - clock)))
+    tick(65)                              -- a quarter of a second past its usual end: anybody's guess
+    v = moves.view
+    assert(#v.hits == 1 and v.hits[1].loose, "an overdue follow-up is a loose mark")
+    start(7, 100); tick(40)
+
+    -- a move that strikes with its left or with its right, each with animations of its own:
+    -- one recording per animation, and the animation that is playing says which one counts
+    names[20] = "cEm0099ActJab"
+    local function jab_run(left, frames)
+        start(20, left and 969 or 968); tick(20)
+        st.mot, st.frame = left and 971 or 970, 0
+        tick(frames or 40)
+    end
+    local function cues_of(view)
+        local n = 0
+        for _, h in ipairs(view.hits) do
+            if not h.info then n = n + 1 end
+        end
+        return n
+    end
+    hpos = vec(50, 0, 50)
+    jab_run(false); start(7, 100); tick(5)
+    jab_run(true); start(7, 100); tick(5)
+    local jab = book.moves["2/20"]
+    assert(jab.hbs and #jab.hbs == 2 and jab.hbs[1].vk == "1:970" and jab.hbs[1].pre[1] == "1:968"
+        and jab.hbs[2].vk == "1:971" and jab.hbs[2].pre[1] == "1:969", "one recording per animation, got "
+        .. tostring(jab.hbs and #jab.hbs))
+    hpos = vec(4, 0, 3)                   -- on its right: where the right jab lands
+    start(20, 968); tick(5)
+    v = moves.view
+    assert(cues_of(v) == 1 and v.hits[1].reach and math.abs((v.hits[1].at - clock) - 25 / 60) < 0.06,
+        "the right jab comes to me: " .. cues_of(v))
+    start(7, 100); tick(40)
+    start(20, 969); tick(5)               -- the left jab: nothing comes to me
+    v = moves.view
+    assert(cues_of(v) == 0 and #v.hits >= 1 and v.hits[1].info, "the left jab does not come to me: " .. cues_of(v))
+    start(7, 100); tick(40)
+    -- hit by the right jab: in a left jab that hit is none of this run's business
+    jab_run(false, 12); touch_by(jab_ball); tick(30)
+    assert(jab.hbs[1].ok == 1, "the recording of the right jab foretold that hit")
+    start(7, 100); tick(40)
+    jab_run(false, 12); touch_by(jab_ball); tick(30)
+    assert(#jab.pts == 1 and jab.pts[1].mkey == "1:970" and jab.pts[1].n == 2, "the right jab hit me twice: "
+        .. tostring(jab.pts[1] and jab.pts[1].mkey))
+    start(7, 100); tick(40)
+    start(20, 968); tick(5)
+    assert(cues_of(moves.view) == 1, "the right jab: one cue (the recording has the hit I took)")
+    start(7, 100); tick(40)
+    start(20, 969); tick(5)
+    v = moves.view
+    assert(cues_of(v) == 0, "a hit learned in the right jab must not be announced in a left jab")
+    start(7, 100); tick(40)
+
+    local function geo_hit(view)
+        for _, h in ipairs(view.hits) do
+            if h.b then return h end
+        end
+        return nil
+    end
+    -- This run winds up twice as fast: the countdown follows the animation of the wind-up (the
+    -- recording knows when each animation began, how fast it played and when it ended). The speed
+    -- holds for that animation only: the strike after it is taken at the speed it usually has.
+    local mo968 = jab.hbs[1].mo["1:968"]
+    assert(mo968 and math.abs(mo968.rate - 60) < 1 and mo968.t1 and math.abs(mo968.t1 - 20 / 60) < 0.04,
+        "animations of the recorded run: " .. tostring(mo968 and mo968.t1))
+    -- (the end of the last animation of a run can only be known from the file)
+    assert(type(jab.hbs[1].mo["1:970"].t1) == "number" and jab.hbs[1].mo["1:970"].t1 > mo968.t1
+        and #jab.hbs[1].mo_list == 2 and jab.hbs[1].mo_list[1] == mo968, "when each animation of the run ended")
+    assert(math.abs((book.rates["1:968"] or 0) - 60) < 2 and math.abs((book.rates["1:970"] or 0) - 60) < 2,
+        "what each animation usually runs at was not learned: " .. tostring(book.rates["1:968"]))
+    hpos = vec(4, 0, 3)
+    st.step = 2
+    start(20, 968); tick(9)               -- frame 18 of 20; the strike comes 10 frames into the next one
+    local gj = geo_hit(moves.view)
+    assert(gj and gj.reach and math.abs((gj.at - clock) - 11 / 60) < 0.02,
+        "wind-up at double speed, strike as usual: the hit is 0.18 s away, got " .. tostring(gj and (gj.at - clock)))
+    st.step = 1
+    start(7, 100); tick(40)
+    assert(math.abs(book.rates["1:968"] - 60) > 5, "the fast run of the wind-up must count for what it usually runs at")
+    -- a strike that usually plays half again as fast as it did in the recorded run: less time for it
+    local usual968, usual970 = book.rates["1:968"], book.rates["1:970"]
+    book.rates["1:968"], book.rates["1:970"] = 60, 90
+    start(20, 968); tick(10)              -- frame 10 of 20: 10 frames of wind-up, then 10 of the strike
+    gj = geo_hit(moves.view)
+    assert(gj and gj.reach and math.abs((gj.at - clock) - (10 / 60 + 10 / 90)) < 0.02,
+        "a strike that is usually faster than recorded: the hit is 0.28 s away, got " .. tostring(gj and (gj.at - clock)))
+    start(7, 100); tick(40)
+    -- the animation changes - a wind-up that runs at double speed, then the strike at its usual
+    -- speed: the countdown must not step (the speed of the one that ended is not carried over)
+    book.rates["1:968"], book.rates["1:970"] = 120, 60
+    st.step = 2
+    start(20, 968); tick(10)              -- the wind-up, to its end
+    gj = geo_hit(moves.view)
+    local before_switch = gj and (gj.at - clock)
+    assert(before_switch and math.abs(before_switch - 10 / 60) < 0.02, "at the end of the wind-up: " .. tostring(before_switch))
+    st.step = 1
+    st.mot, st.frame = 970, 0
+    tick(2)                               -- two frames into the strike
+    gj = geo_hit(moves.view)
+    assert(gj and math.abs((gj.at - clock) - (before_switch - 2 / 60)) < 0.02,
+        "the countdown stepped when the animation changed: " .. tostring(before_switch) .. " -> " .. tostring(gj and (gj.at - clock)))
+    start(7, 100); tick(40)
+    book.rates["1:968"], book.rates["1:970"] = usual968, usual970
+    -- The cue check says when a foretold time did step: by how much, which way, how far into the
+    -- move and after what. Here the wind-up is cut short - the strike begins 12 frames early.
+    local jcue = moves.stats.cue
+    local j_all, j_anim = jcue.jumped, jcue.jump_why.anim or 0
+    start(20, 968); tick(8)
+    st.mot, st.frame = 970, 0
+    tick(10); touch_by(jab_ball); tick(1)
+    local jl = jcue.log[#jcue.log]
+    assert(jl and jl.src == "recording" and jl.jump and math.abs(jl.jump - 12 / 60) < 0.05 and jl.jump_d < 0
+        and jl.jump_why == "anim" and math.abs(jl.jump_el - 9 / 60) < 0.04, "a step in the foretold time: "
+        .. tostring(jl and jl.jump) .. " " .. tostring(jl and jl.jump_why) .. " at " .. tostring(jl and jl.jump_el))
+    assert(jcue.jumped == j_all + 1 and jcue.jump_why.anim == j_anim + 1, "the step was not counted by its cause")
+    tick(30)
+    start(7, 100); tick(40)
+    -- A hit I took is matched to the recording by the frame of its animation, not by the clock: in
+    -- another run the wind-up before it may have taken much longer. Behind the monster the right
+    -- jab does not come to me, and once it is under way the hit I took in it is not announced...
+    hpos = vec(0, 0, -6)
+    jab_run(false, 9)
+    assert(cues_of(moves.view) == 0, "behind the jab, under way: nothing to dodge, got " .. cues_of(moves.view))
+    start(7, 100); tick(40)
+    -- ... also when that hit was learned in runs whose wind-up took 0.6 s longer
+    local jp = nil
+    for _, pt in ipairs(jab.pts) do
+        if pt.mkey == "1:970" then jp = pt end
+    end
+    assert(jp and jp.n >= 2 and jp.mf, "the hit I took in the right jab")
+    local jp_t = jp.t
+    jp.t = jp.t + 0.6
+    jab_run(false, 9)
+    assert(cues_of(moves.view) == 0, "a hit learned at another pace must still be matched to the recording, got "
+        .. cues_of(moves.view))
+    jp.t = jp_t
+    start(7, 100); tick(40)
+    -- A move that has not begun yet is foretold at the speed its animations usually have, not at the
+    -- speed of the one run that was recorded. A lead-in of 30 frames, always followed by the jab:
+    names[21] = "cEm0099ActPreJab"
+    hpos = vec(4, 0, 3)
+    for _ = 1, 3 do
+        start(21, 990); tick(30)
+        jab_run(false); start(7, 100); tick(40)
+    end
+    local lead_in = book.moves["2/21"]
+    assert(lead_in and lead_in.next and lead_in.next["2/20"] and lead_in.next["2/20"].n == 3, "the lead-in to the jab")
+    local keep968, keep970 = book.rates["1:968"], book.rates["1:970"]
+    book.rates["1:968"], book.rates["1:970"] = 60, 60
+    start(21, 990); tick(12)              -- 18 frames of lead-in left, then 20 of wind-up, then 10 into the strike
+    gj = geo_hit(moves.view)
+    assert(gj and gj.chained and gj.reach and math.abs((gj.at - clock) - 48 / 60) < 0.04,
+        "the jab after its lead-in, at the recorded speed: " .. tostring(gj and (gj.at - clock)))
+    book.rates["1:968"] = 90              -- its wind-up usually takes two thirds of the recorded time
+    tick(1)
+    gj = geo_hit(moves.view)
+    assert(gj and gj.chained and math.abs((gj.at - clock) - (17 / 60 + 20 / 90 + 10 / 60)) < 0.03,
+        "a move that has not begun must be foretold at its usual speed: " .. tostring(gj and (gj.at - clock)))
+    tick(17)
+    jab_run(false); start(7, 100); tick(40)
+    -- The recording and the hits I took may disagree about WHEN the strike comes: a recording is one
+    -- run, and its wind-up may have been drawn out. While they agree, the recording's mark is the cue...
+    local jp_n = jp.n
+    jp.n = 6
+    book.rates["1:968"], book.rates["1:970"] = 60, 60 -- (the usual speeds: those of the recorded run)
+    start(20, 968); tick(5)
+    assert(cues_of(moves.view) == 1, "the recording and the hits I took agree: one cue, got " .. cues_of(moves.view))
+    start(7, 100); tick(40)
+    -- ... but when the hits I took came 0.4 s sooner than this recording has them, the hit I took
+    -- stays on the timeline beside it, at its own time (the recording's mark would come too late)
+    jp.t = jp_t - 0.4
+    start(20, 968); tick(5)
+    v = moves.view
+    local first_cue = nil
+    for _, h in ipairs(v.hits) do
+        if not h.info and not first_cue then first_cue = h end
+    end
+    assert(cues_of(v) == 2 and first_cue and not first_cue.reach
+        and math.abs((first_cue.at - clock) - (jp.t - 5 / 60)) < 0.03,
+        "a recording of a drawn-out run must not hide when the hit usually comes: " .. cues_of(v) .. " cue(s)")
+    jp.t = jp_t
+    start(7, 100); tick(40)
+    -- Such a recording - here of a run whose wind-up took 30 frames longer, made while nothing was
+    -- known about when the strike usually comes...
+    hpos = vec(50, 0, 50)
+    local function long_jab()
+        start(20, 968); tick(50)
+        st.mot, st.frame = 970, 0
+        tick(40)
+    end
+    jp.n = 1
+    jab.hbs[1].on = jab.hbs[1].on - 0.1   -- (so that the next run "shows more")
+    long_jab(); start(7, 100); tick(5)
+    local drawn = jab.hbs[1]
+    assert(math.abs(drawn.bursts[1].t - 60 / 60) < 0.05, "the drawn-out run was recorded: " .. tostring(drawn.bursts[1].t))
+    -- ... goes as soon as a usual run comes along, once the hits I took say when the strike comes
+    jp.n = 6
+    jab_run(false); start(7, 100); tick(5)
+    assert(jab.hbs[1] ~= drawn and math.abs(jab.hbs[1].bursts[1].t - 30 / 60) < 0.05,
+        "the recording of an unusual run must be replaced by a usual one: " .. tostring(jab.hbs[1].bursts[1].t))
+    -- and a usual recording is not replaced by an unusual run, even one that "shows more"
+    local usual_rec = jab.hbs[1]
+    usual_rec.on = usual_rec.on - 0.1
+    long_jab(); start(7, 100); tick(5)
+    assert(jab.hbs[1] == usual_rec, "an unusual run must not take the place of a usual recording")
+    usual_rec.on = usual_rec.on + 0.1
+    jp.n = jp_n
+    book.rates["1:968"], book.rates["1:970"] = keep968, keep970
+    hpos = vec(4, 0, 3)
+    start(7, 100); tick(40)
+    -- a recording from before the animations of a run were kept: the next whole run takes its
+    -- place, and where the move wants its victim is carried over
+    local old_rec = jab.hbs[1]
+    old_rec.mo_s, old_rec.mo, old_rec.n = nil, {}, 5
+    old_rec.bursts[1].ax, old_rec.bursts[1].az = 1.5, 2
+    hpos = vec(50, 0, 50)
+    jab_run(false); start(7, 100); tick(5)
+    assert(jab.hbs[1] ~= old_rec and jab.hbs[1].vk == "1:970" and jab.hbs[1].mo["1:968"]
+        and jab.hbs[1].bursts[1].ax == 1.5 and jab.hbs[1].bursts[1].az == 2,
+        "an old recording must be replaced by the next whole run, keeping its aim")
+    local new_rec = jab.hbs[1]
+    jab_run(false); start(7, 100); tick(5)
+    assert(jab.hbs[1] == new_rec, "... and that one stays")
+    new_rec.bursts[1].ax, new_rec.bursts[1].az = nil, nil
+    start(7, 100); tick(40)
+    -- its left jab has hit me twice, but (say) was never recorded: the recording of the right jab
+    -- says nothing about a left jab
+    hpos = vec(-4, 0, 3)
+    jab_run(true, 12); touch_by(jab_ball); tick(30)
+    start(7, 100); tick(40)
+    jab_run(true, 12); touch_by(jab_ball); tick(30)
+    start(7, 100); tick(40)
+    local both = jab.hbs
+    assert(#both == 2 and both[1].vk == "1:970" and #jab.pts == 2, "two jabs, two hits learned: " .. #jab.pts)
+    jab.hbs = { both[1] }
+    hpos = vec(4, 0, 3)                   -- where the RIGHT jab lands
+    jab_run(true, 5)                      -- five frames into the left strike
+    v = moves.view
+    assert(geo_hit(v) == nil and cues_of(v) == 1 and math.abs((v.hits[1].at - clock) - 8 / 60) < 0.03,
+        "a strike animation without a recording: only the hit I took in it, got " .. cues_of(v) .. " geo "
+        .. tostring(geo_hit(v) ~= nil) .. " eta " .. tostring(v.hits[1] and (v.hits[1].at - clock)))
+    jab.hbs = both
+    book.hb_dirty = true                  -- (the file may have been written while one was taken away)
+    start(7, 100); tick(40)
+    -- a move whose recordings were wrong about real hits again and again: the hit I took is
+    -- announced even where the recording says that the hitbox does not come to me
+    hpos = vec(gap_x, 0, 7)
+    start(15, 900); tick(32)
+    assert(cues_of(moves.view) == 0, "the recording is believed: " .. cues_of(moves.view))
+    snap.gk, snap.gb = 1, 4
+    tick(1)
+    assert(cues_of(moves.view) == 1, "a recording that was wrong too often must not overrule a hit I took")
+    snap.gk, snap.gb = nil, nil
+    start(7, 100); tick(60)
+    -- a cue that is up stays up while the hitbox still passes close by: no flicker as I step about
+    local sx = snap.hb.samples[3].shapes[1][1]
+    hpos = vec(sx, 0, 4)
+    start(15, 900); tick(5)
+    local gh = geo_hit(moves.view)
+    assert(gh and gh.reach and not gh.near, "the ball comes to me")
+    hpos = vec(sx, 0, 5.2)                -- a step back: now it passes 0.8 m in front of me
+    tick(1)
+    gh = geo_hit(moves.view)
+    assert(gh and gh.reach and gh.near and not gh.info, "a cue that was up stays up for a hitbox that passes close by")
+    tick(24)                              -- ... but only for a moment: it does not come to me any more
+    gh = geo_hit(moves.view)
+    assert(gh and gh.info and not gh.reach, "after 0.4 s out of its way the cue must be gone")
+    start(7, 100); tick(60)
+    start(15, 900); tick(5)               -- standing there from the start: it never was a cue
+    gh = geo_hit(moves.view)
+    assert(gh and gh.info and not gh.reach, "passing close by alone is a faint mark")
+    -- ... but the hit I took from this move stays announced there while the attack is under way: at
+    -- the edge of what a recording shows, the next run may reach a little further
+    tick(27)                              -- frame 32: the ball is out and passes 0.8 m in front of me
+    assert(cues_of(moves.view) == 1, "a hit I took must stay announced where a hitbox passes close by me, got "
+        .. cues_of(moves.view))
+    start(7, 100); tick(80)
+    -- a cue for nothing right after I was hurt is no false alarm: attacks pass through a hunter who is down
+    hpos = vec(gap_x, 0, 4)
+    local c_unsure, c_false2 = cue.unsure, cue.false_recording
+    start(15, 900); tick(20)
+    h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+    tick(40)
+    start(7, 100); tick(40)
+    assert(cue.unsure == c_unsure + 1 and cue.false_recording == c_false2, "not a false alarm after a hit: unsure "
+        .. cue.unsure .. " false " .. cue.false_recording)
+    hpos = vec(0, 0, 0)
+    start(7, 100); tick(80)
+
+    -- what goes to disk: the moves file without recordings, and the recordings as text
+    moves.save_all()
+    local mfile = saved_tables["PracticeArena/moves_EM0099_00_0.json"]
+    local hfile = saved_tables["PracticeArena/hitboxes_EM0099_00_0.json"]
+    assert(mfile and mfile.version == 2 and mfile.moves["2/12"] and mfile.moves["2/12"].hb == nil
+        and mfile.moves["2/14"].aim.n == 1 and mfile.moves["2/13"].pts[1].src == "body", "moves file is wrong")
+    assert(hfile and hfile.version == 3 and type(hfile.moves["2/13"].root) == "string"
+        and type(hfile.moves["2/13"].samples[1].s) == "string" and hfile.moves["2/13"].samples[1].shapes == nil
+        and hfile.moves["2/13"].samples[1].b == nil and hfile.moves["2/13"].bursts[1].az
+        and hfile.moves["2/12"].samples[1].ids == "101n", "hitbox file is wrong")
+    assert(hfile.moves["2/20"].pre == "1:968" and hfile.moves["2/20~2"].pre == "1:969"
+        and hfile.moves["2/20~2"].samples[1].mkey == "1:971", "both recordings of the jab must be saved")
+    assert(mfile.moves["2/18"].next["2/19"].m["1:961"].n == 2, "link timing by animation must be saved")
+    assert(type(hfile.moves["2/20"].mo) == "string" and hfile.moves["2/20"].mo:find("1:968,", 1, true)
+        and mfile.moves["2/20"].gk >= 1, "the animations of a recorded run and the per-move count must be saved")
+
+    -- a hit caused by the hunter's own object teaches nothing
+    local learned = moves.stats.learned
+    h_dmg.pre({ 0, hunter, hit_from(hunter_obj) })
+    tick(1)
+    assert(moves.stats.learned == learned and moves.stats.unattributed == 1, "own hit must be ignored")
+
+    -- my own moves: an attack chained into Foresight Slash, learned from the game's own signals
+    local h_nohit, h_mikiri, h_dodge = hooks["startNoHitTimer"], hooks["doHitMikiri"], hooks["beginDodgeNoHit"]
+    assert(h_nohit and h_mikiri and h_dodge and hooks["startHyperArmorTimer"], "hooks on my own moves missing")
+    local _, wnames = util.enum("app.WeaponDef.TYPE")
+    local wname = wnames[3]
+    assert(moves.view.lanes[1].label == "DODGE", "nothing learned yet: the menu answer must be used")
+    hst.idx = 10; tick(20)
+    hst.idx = 20; tick(3)
+    assert(h_nohit.pre({ 0, hunter, 0.4 }) == sdk.PreHookResult.CALL_ORIGINAL) -- no-hit time of 0.4 s begins
+    h_nohit.pre({ 0, { __addr = 5 }, 0.4 })                                      -- another hunter: ignored
+    tick(9)
+    h_mikiri.pre({ 0, hunter, hit_from(em_obj), 1 })                           -- the counter catches a hit
+    tick(1)
+    local ab = moves.answers[wname]
+    local fs = ab and ab.acts["1/20"]
+    assert(fs, "Foresight Slash was not learned")
+    assert(fs.name == "MikiriSlash" and fs.uses == 1 and fs.from["1/10"] == 1, "answer bookkeeping is wrong")
+    assert(math.abs(fs.begin_at - 2 / 60) < 0.02 and math.abs(fs.len - 0.4) < 1e-6, "no-hit time is wrong")
+    assert(fs.ok_n == 1 and math.abs(fs.ok_min - 11 / 60) < 0.02 and fs.kind == "counter", "caught hit is wrong")
+    assert(moves.feedback and moves.feedback.text:sub(1, 2) == "OK", "no feedback after a caught hit")
+    assert(#moves.hero_events == 2, "expected 2 notes, got " .. #moves.hero_events)
+    -- a roll out of the idle stance
+    hst.idx = 44; tick(5)
+    hst.idx = 50; tick(1)
+    h_dodge.pre({ 0, hunter, 2 })
+    tick(1)
+    local roll = ab.acts["1/50"]
+    assert(roll and roll.from["1/44"] == 1 and roll.len == nil and roll.begin_at < 0.05, "roll was not learned")
+    -- an attack that reaches me during the roll and does nothing shows how long the roll protects
+    -- (only counted when I was not hit in the second before: after a hit the game lets attacks pass anyway)
+    hst.idx = 44; tick(40)
+    hst.idx = 50; tick(1)
+    h_dodge.pre({ 0, hunter, 0 })
+    tick(6)
+    h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(2)
+    tick(1)
+    assert(roll.ok_n == 1 and math.abs(roll.ok_max - 0.1) < 0.03, "evaded hit not noted: " .. tostring(roll.ok_max))
+    -- guarding: the game reports each guarded hit with its reaction level; a "just" one is a perfect guard
+    local h_guard, h_apply = hooks["useGuardStamina"], hooks["applyDamage"]
+    assert(h_guard and h_apply and hooks["requestUseSlidingStamina"] and hooks["set_ParryDamageReduceRate"],
+        "research hooks missing")
+    hnames[60] = "cWp01GuardStart"
+    hst.idx = 44; tick(5)
+    hst.idx = 60; tick(7)                 -- the guard has been up for 0.1 s
+    local just = 0
+    for i, name in ipairs(ENUM_NAMES) do if name == "JUST_GUARD" then just = i end end
+    assert(h_guard.pre({ 0, { __addr = 1 }, just, 0, 0 }) == sdk.PreHookResult.CALL_ORIGINAL) -- someone else's
+    assert(h_guard.pre({ 0, stamina_obj, 2, 3, 1 }) == sdk.PreHookResult.CALL_ORIGINAL)       -- an ordinary guard
+    tick(1)
+    local notes_before = #moves.hero_events
+    h_guard.pre({ 0, stamina_obj, 0, 0, 1 })                                                  -- a hit that was not guarded
+    tick(1)
+    assert(#moves.hero_events == notes_before, "an unguarded hit must not be listed as a guard")
+    assert(ab.acts["1/60"] == nil, "an ordinary guard must not count as a perfect one")
+    hst.idx = 44; tick(5)
+    hst.idx = 60; tick(7)
+    h_guard.pre({ 0, stamina_obj, just, 0, 1 })
+    h_apply.pre({ 0, status_obj, mock("damageinfo"), hunter })
+    tick(1)
+    local guard = ab.acts["1/60"]
+    assert(guard and guard.kind == "guard" and guard.ok_n == 1 and math.abs(guard.ok_max - 0.1) < 0.03,
+        "perfect guard not learned")
+    assert(moves.feedback.text:find("perfect guard", 1, true), "no feedback after a perfect guard")
+    local last_note = moves.hero_events[#moves.hero_events]
+    assert(last_note.kind == "guard" and last_note.flag == true and last_note.label:find("JUST_GUARD", 1, true))
+    assert(#moves.probe >= 1 and moves.probe[1].kind == "damage_info", "damage details were not recorded")
+    check_json(moves.probe, "probe_hits.json")
+    local found_guard_class = false
+    for _, c in ipairs(moves.research_types) do if c == "cWp01GuardStart" then found_guard_class = true end end
+    assert(found_guard_class, "the guard move's class was not queued for a type dump")
+    assert(moves.pass_seen[wname .. ":1/50"] and moves.pass_seen[wname .. ":1/50"].n == 1, "passed attack not listed")
+    -- the rows follow my state: idle -> the roll first; after the attack -> Foresight Slash first
+    hst.idx = 44; tick(1)
+    local lanes = moves.view.lanes
+    assert(#lanes == 3 and lanes[1].label == "HunterDodge" and lanes[1].bright, "idle: the roll must come first")
+    assert(lanes[2].label == "GuardStart" and lanes[2].bright and not lanes[3].bright,
+        "idle: the guard is the second row, Foresight Slash (not reachable from idle) the dim third")
+    assert(math.abs(lanes[1].e - lanes[1].s - 0.25) < 1e-6, "unknown length must use the assumed window")
+    hst.idx = 10; tick(1)
+    lanes = moves.view.lanes
+    assert(lanes[1].label == "MikiriSlash" and lanes[1].bright and not lanes[2].bright, "after an attack: Foresight first")
+    assert(lanes[1].s < 0.05 and math.abs(lanes[1].e - (fs.begin_at + 0.4)) < 0.01, "Foresight window is wrong")
+    -- when to start it for a hit 0.3 s / 1.0 s away
+    local on, wait = moves.lane_state(lanes[1], { { at = clock + 0.3, n = 2 } }, clock)
+    assert(on == true and wait == nil)
+    on, wait = moves.lane_state(lanes[1], { { at = clock + 1.0, n = 2 } }, clock)
+    assert(on == false and math.abs(wait - (1.0 - lanes[1].e)) < 1e-6)
+    moves.draw()
+    -- started too early: the hit lands after the protection is over
+    hst.idx = 20; tick(1); tick(36)
+    h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+    tick(1)
+    assert(moves.feedback.text:sub(1, 9) == "TOO EARLY", "feedback: " .. moves.feedback.text)
+    -- started too late: the hit lands before the protection begins
+    hst.idx = 10; tick(3)
+    hst.idx = 20; tick(1)
+    h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+    tick(1)
+    assert(moves.feedback.text:sub(1, 8) == "TOO LATE", "feedback: " .. moves.feedback.text)
+    assert(fs.uses == 1 and fs.ok_n == 1, "runs without a signal from the game must not be counted")
+    moves.draw()
+
+    tick(60)
+    assert(#moves.summary >= 4, "menu summary missing")
+    assert(type(moves.status_text()) == "string")
+    check_json(moves.describe(), "moves_log.json")
+    h_dmg.pre({ 0, hunter, hit_from(em_obj) }) -- something new to save, whenever the last timed save was
+    tick(1)
+    local n_saved = #saved
+    moves.save_all()
+    assert(#saved > n_saved, "learned moves were not saved")
+    local found_answers = false
+    for _, path in ipairs(saved) do
+        if path == "PracticeArena/answers_" .. wname .. ".json" then found_answers = true end
+    end
+    assert(found_answers, "my own moves were not saved")
+
+    -- The fight recorder. It writes down what the reader reads; run_smoke.py then plays the
+    -- recording back through tools/replay and must come to the very same numbers. So this is a
+    -- fight with a bit of everything in it: every move of the monster, hits that land, hits that
+    -- are rolled through, a projectile, a faster monster, the monster gone for a moment, the
+    -- hunter nowhere for a moment, a setting changed and learned moves forgotten on the way.
+    -- (in a function of its own: a Lua function can have 200 local variables, and this one is full)
+    ;(function()
+        local trace = require("practice_arena.trace")
+        moves.save_all()
+        local plain_load = json.load_file
+        json.load_file = function(path) return deep_copy(saved_tables[path]) end -- the reader's files, as in the game
+        local hits_before = moves.stats.cue.hits
+        trace.start()
+        assert(trace.active and moves.tap, "the recorder did not start: " .. tostring(trace.state))
+        assert(moves.stats.cue.hits == 0 and next(moves.books) == nil and hits_before > 0,
+            "a recording begins with the reader started over: " .. tostring(moves.stats.cue.hits) .. " "
+            .. tostring(next(moves.books)) .. " " .. tostring(hits_before))
+        local seed = 20261223
+        local function rnd(n)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            return (seed // 65536) % n
+        end
+        local function live_ball()
+            if st.idx == 12 and st.frame >= 40 and st.frame <= 60 then return sweep_ball end
+            if st.idx == 13 and st.frame >= 1 then return lunge_ball end
+            if st.idx == 14 and st.frame >= 40 and st.frame <= 50 then return stab_ball end
+            if st.idx == 15 and st.frame >= 30 and st.frame <= 40 then return snap_ball end
+            if st.idx == 20 and (st.mot == 970 or st.mot == 971) and st.frame >= 10 and st.frame <= 20 then return jab_ball end
+            return nil
+        end
+        local function on_me(ball)
+            local sh = ball.get_TransformedShape()
+            local c, r = sh.get_Center(), sh.get_Radius()
+            local dx, dy, dz = c.x - hpos.x, c.y - 0.9, c.z - hpos.z
+            return math.sqrt(dx * dx + dy * dy + dz * dz) <= r + 0.45
+        end
+        local function struck(col, result, hurts, owner)
+            local hit = hit_from(owner or em_obj)
+            local base = hit.call
+            hit.call = function(self, n)
+                if n == "get_AttackCollidable" then return col end
+                return base(self, n)
+            end
+            h_touch.pre({ 0, hunter, hit }); h_touch.post(result)
+            if hurts then h_dmg.pre({ 0, hunter, hit }) end
+        end
+        local pellet = { __addr = 700999, get_address = function(self) return self.__addr end } -- nobody's hitbox
+        local picks = { 12, 13, 14, 15, 20, 5, 12, 14, 40, 40 }
+        -- A beam: what a monster shoots is a game object of its own (a "shell", component app.AppShell,
+        -- the shooter is its owner) with a collider switcher of its own. Move 40 shoots one from frame
+        -- 30 to 60: 12 m long and 0.6 m thick, sweeping from the monster's left to its right. Its
+        -- request sets have the ids 5 (nothing in it) and 9 (the beam).
+        local shells = require("practice_arena.shells")
+        local hbox = require("practice_arena.hitbox")
+        names[40] = "cEm0099ActLaser"
+        em_obj.get_Name = function() return "em0099_00" end
+        local function beam_ends()
+            local a = (st.frame - 45) * 0.03
+            return vec(2 * math.sin(a), 1.0, 2 * math.cos(a)), vec(14 * math.sin(a), 1.0, 14 * math.cos(a))
+        end
+        local function typed(name) return function() return { get_full_name = function() return name end } end end
+        local beam_go, beam_switcher
+        local beam_col = { __addr = 701130, get_address = function(self) return self.__addr end,
+            get_Enabled = function() return true end, get_GameObject = function() return beam_go end,
+            get_TransformedShape = function()
+                return { get_type_definition = function() return { get_name = function() return "CapsuleShape" end } end,
+                    get_PosA = function() return (beam_ends()) end,
+                    get_PosB = function() return select(2, beam_ends()) end,
+                    get_Radius = function() return 0.6 end }
+            end }
+        local beam_rsc = {
+            getRequestSetGroupsCount = function() return 1 end,
+            getNumRequestSetsFromIndex = function() return 2 end,
+            getRequestSetId = function(_, g, place) return 5 + place * 4 end,
+            getNumCollidablesFromIndex = function(_, g, place) return place == 1 and 1 or 0 end,
+            getCollidableFromIndex = function() return beam_col end,
+            getRequestSetUserDataFromIndex = function() return { get_type_definition = typed("app.col_user_data.AttackParamShell") } end,
+        }
+        local function shell_object(addr, name, owner)
+            local comp = { get_ShellOwner = function() return owner end, get_type_definition = typed("app.EmShellLaser") }
+            local go = { __addr = addr, get_address = function(self) return self.__addr end, get_Name = function() return name end }
+            local sw = { __addr = addr + 1, get_address = function(self) return self.__addr end,
+                get_GameObject = function() return go end, get_RequestSetCollider = function() return beam_rsc end,
+                get_AttackResourceIndex = function() return 0 end, get_type_definition = typed("app.ColliderSwitcher") }
+            function go:call(what, t)
+                if what == "getComponent(System.Type)" then
+                    return type(t) == "table" and rawget(t, "__kind") == "typeof:app.AppShell" and comp or nil
+                end
+                if what == "get_Components" then return { get_elements = function() return { comp, sw } end } end
+                return nil
+            end
+            comp.get_GameObject = function() return go end
+            return go, sw
+        end
+        beam_go, beam_switcher = shell_object(701110, "em0099_00_shell_laser", em_obj)
+        local _, my_shot = shell_object(701210, "wp03_shell_slash", hunter_obj)   -- a shell of my own: none of the reader's business
+        local _, stray = shell_object(701310, "gm000_shell_rock", nil)            -- a shell that is nobody's
+        local function beam_live() return st.idx == 40 and st.frame >= 30 and st.frame <= 60 end
+        local function shoot()
+            if beam_live() then
+                activate["UInt32"].pre({ 0, beam_switcher, 5 })
+                activate["Boolean,UInt32,UInt32"].pre({ 0, beam_switcher, st.frame == 30 and 1 or 0, 0, 9 })
+                activate["Boolean,UInt32,UInt32"].pre({ 0, beam_switcher, 0, 0, 9 }) -- (asked twice in one update: read once)
+            end
+            if st.idx == 5 and st.frame >= 20 and st.frame <= 24 then
+                activate["UInt32,UInt32"].pre({ 0, my_shot, 0, 9 })
+                activate["UInt32,UInt32"].pre({ 0, stray, 0, 9 })
+            end
+        end
+        local shells_before = shells.stats.shells
+        names[31] = "app.cEm0099_00ActRoarNeverSeenBefore" -- a move no file knows: its name comes from the game
+        local function f32(v) return (string.unpack("<f", string.pack("<f", v))) end
+        local landed, rolled, shells_hit, beamed = 0, 0, 0, 0
+        for round = 1, 120 do
+            local pick = picks[rnd(#picks) + 1]
+            -- where I stand: mostly where that move reaches, now and then anywhere
+            if rnd(5) == 0 then
+                hpos = vec(rnd(13) - 6 + rnd(10) / 10, 0, 1 + rnd(8) + rnd(10) / 10)
+            elseif pick == 13 then
+                hpos = vec(rnd(11) / 10 - 0.5, 0, 3 + rnd(9))
+            elseif pick == 15 then
+                hpos = vec(rnd(9) - 4 + rnd(10) / 10, 0, 3.5 + rnd(10) / 10)
+            elseif pick == 20 then
+                hpos = vec((rnd(2) == 0 and 4 or -4) + rnd(10) / 10 - 0.5, 0, 2.5 + rnd(10) / 10)
+            elseif pick == 40 then
+                hpos = vec(rnd(7) - 3 + rnd(10) / 10, 0, 4 + rnd(7))
+            else
+                hpos = vec(rnd(5) - 2 + rnd(10) / 10, 0, 2 + rnd(20) / 10)
+            end
+            -- (the game's numbers are 32-bit floats; the harness's own are not: both kinds)
+            if round % 2 == 0 then hpos = vec(f32(hpos.x + 0.0123), 0, f32(hpos.z + 0.0456)) end
+            -- (twice as fast now and then, and now and then at a speed that gives frames in between)
+            st.step = round % 7 == 3 and 2 or (round % 7 == 5 and 1.3 or 1)
+            hst.idx = 44
+            start(7, 100); tick(8 + rnd(25))
+            if round % 9 == 4 then h_enter.pre({ 0, char, 0 }); tick(20) end   -- the walk, begun anew
+            if round % 8 == 6 then struck(pellet, 0, true, hunter_obj); tick(3) end -- my own barrel bomb
+            if round % 8 == 2 then                                              -- something that is nobody's
+                struck(pellet, 0, true, { __addr = 700998, get_address = function(self) return self.__addr end })
+                tick(3)
+            end
+            if round % 10 == 5 then start(31, 631); tick(30) end
+            if pick == 20 then
+                start(21, 968); tick(20)
+                start(20, rnd(2) == 0 and 970 or 971)
+            else
+                start(pick, 600 + pick)
+            end
+            local roll_at = round % 3 == 0 and (15 + rnd(35)) or nil
+            for i = 1, 75 do
+                if i == roll_at then
+                    hst.idx = 50
+                    h_dodge.pre({ 0, hunter, 2 }); h_nohit.pre({ 0, hunter, 0.4 })
+                elseif roll_at and i == roll_at + 30 then
+                    hst.idx = 44
+                end
+                shoot()
+                tick(1)
+                local ball = live_ball()
+                if beam_live() then
+                    local a, b = beam_ends()
+                    if hbox.distance({ a.x, a.y, a.z, 0.6, b.x, b.y, b.z }, hpos.x, 0.9, hpos.z) <= 0.45 then
+                        struck(beam_col, hst.idx == 50 and 2 or 0, hst.idx ~= 50, beam_go)
+                        beamed = beamed + 1
+                    end
+                elseif ball and on_me(ball) then
+                    if hst.idx == 50 then
+                        struck(ball, 2, false); rolled = rolled + 1
+                    else
+                        struck(ball, 0, true); landed = landed + 1
+                    end
+                elseif pick == 5 and st.frame == 60 and round % 2 == 0 then
+                    struck(pellet, 0, true); shells_hit = shells_hit + 1
+                end
+            end
+            if round == 40 then
+                st.dead = true; tick(12); st.dead = false; tick(12)      -- the monster is gone, and back
+            elseif round == 60 then
+                local there = player.position
+                player.position = function() return nil end; tick(5)     -- the hunter is nowhere
+                player.position = there
+            elseif round == 70 then
+                moves.set_preset(2, 0.2)                                  -- another answer picked in the menu
+            elseif round == 50 then
+                hunter.get_WeaponType = function() error("not now") end   -- no weapon type to be read
+            elseif round == 52 then
+                hunter.get_WeaponType = function() return -1 end          -- "INVALID", as the game has it at times
+            elseif round == 54 then
+                hunter.get_WeaponType = function() return 3 end
+            elseif round == 80 then
+                moves.show_single = false                                 -- hits seen once are no cue any more
+            elseif round == 90 then
+                moves.forget_answers()
+            elseif round == 100 then
+                moves.forget()                                            -- and everything about the monster
+            end
+        end
+        st.step = 1
+        assert(landed >= 20 and rolled >= 3 and shells_hit >= 2 and beamed >= 10, string.format(
+            "the recorded fight must have hits in it: %d landed, %d rolled through, %d projectiles, %d by the beam",
+            landed, rolled, shells_hit, beamed))
+        -- the shells: found, their hitboxes read, the hits by them known for what they are
+        local ps = shells.probe.shells["em0099_00_shell_laser"]
+        assert(shells.stats.shells - shells_before >= 8 and ps and ps.n >= 5, "every beam is a shell of its own: "
+            .. tostring(shells.stats.shells - shells_before))
+        assert(ps.owner == "em0099_00" and ps.type == "app.EmShellLaser" and ps.max_shapes == 1 and ps.kinds.CapsuleShape
+            and math.abs(ps.length - 12) < 1e-6 and math.abs(ps.radius - 0.6) < 1e-9 and ps.flag_on >= 1 and ps.flag_off > ps.flag_on,
+            "what the probe says about the beam: " .. tostring(ps.owner) .. " " .. tostring(ps.length))
+        assert(#ps.components == 2 and ps.collider[1] == "1 group(s)" and ps.collider[3]:find("id 9: 1 collidable", 1, true),
+            "what the beam is made of: " .. tostring(ps.collider[3]))
+        assert(shells.stats.hits_known >= beamed and shells.stats.no_set == 0 and #shells.probe.hits >= 3,
+            "hits by the beam: " .. shells.stats.hits_known .. " of " .. beamed)
+        local close = nil
+        for _, d in ipairs(shells.probe.hits) do
+            if d.collidable_of == "em0099_00_shell_laser" then close = d end
+        end
+        assert(close and close.heard_from and close.kind == "CapsuleShape" and close.shell_owner_collidable == "em0099_00"
+            and close.actual_owner == "em0099_00_shell_laser", "the close look at a hit by the beam")
+        assert(shells.probe.shells["wp03_shell_slash"] and shells.probe.shells["gm000_shell_rock"].owner == "none")
+        local wanted = {}
+        for _, name in ipairs(shells.types) do wanted[name] = true end
+        assert(wanted["app.EmShellLaser"] and wanted["app.ColliderSwitcher"], "the types a shell is made of must be asked for")
+        local c, geo = moves.stats.cue, moves.stats.geo
+        assert(c.hits >= 40 and c.early >= 10 and c.early < c.hits, string.format(
+            "the recorded fight must have cues that came in time and cues that did not: %d hits, %d early", c.hits, c.early))
+        local id, n_frames = trace.active.id, trace.active.frames
+        assert(moves.books["EM0099_00_0"].moves["2/31"].name == "RoarNeverSeenBefore", "the new move's name")
+        assert(moves.answers["WP-1"], "a weapon type of -1 is a weapon like any other to the reader")
+        trace.stop("harness")
+        moves.set_preset(1, 0.1)
+        moves.show_single = true
+        -- Switched on in the menu, the recorder runs by itself: it begins when there is a monster -
+        -- here in the middle of a fight, even of a move -, ends after its time and begins anew.
+        local t_max, b_max = trace.MAX_SECONDS, trace.MAX_BYTES
+        trace.MAX_SECONDS = 2
+        hpos = vec(0.5, 0, 3)
+        start(12, 612); tick(30)
+        trace.update(true)
+        assert(trace.active and trace.active.id ~= id and trace.state == "recording", "it must begin by itself: " .. trace.state)
+        local id2 = trace.active.id
+        for _ = 1, 110 do
+            tick(1)
+            local ball = live_ball()
+            if ball and on_me(ball) then struck(ball, 0, true) end
+            trace.update(true)
+        end
+        assert(trace.active and trace.active.id == id2, "two seconds are not over yet")
+        start(14, 614)
+        for _ = 1, 15 do tick(1); trace.update(true) end
+        assert(trace.last.id == id2 and trace.last.why == "time limit", "its time is over: it must end")
+        local id3 = trace.active and trace.active.id
+        assert(id3 and id3 ~= id2, "... and the next one must begin with the next update")
+        for _ = 1, 70 do
+            tick(1)
+            local ball = live_ball()
+            if ball and on_me(ball) then struck(ball, 0, true) end
+        end
+        assert(trace.status_text():find("^recording 0:01, ") and #trace.summary() == 3, "menu text: " .. trace.status_text())
+        -- no monster for a while: the recording ends
+        trace.IDLE_SECONDS, st.dead = 0.5, true
+        for _ = 1, 50 do tick(1); trace.update(true) end
+        st.dead, trace.IDLE_SECONDS, trace.MAX_SECONDS = false, 10, t_max
+        assert(not trace.active and trace.last.id == id3 and trace.last.why == "no monster" and trace.state == "waiting for a monster",
+            "no monster: " .. tostring(trace.last.why) .. " / " .. trace.state)
+        -- enough written: no new one until recording is switched off and on again
+        tick(12)
+        trace.MAX_BYTES = 1
+        trace.update(true)
+        assert(not trace.active and trace.blocked and trace.state:find("^stopped: "), "the limit: " .. trace.state)
+        trace.update(false)
+        assert(trace.blocked == nil and trace.state == "off" and trace.written == 0)
+        trace.MAX_BYTES = b_max
+        -- the reader switched off: nothing is recorded
+        moves.enabled = false
+        trace.update(true)
+        assert(not trace.active and trace.state:find("^waiting for the move reader"), trace.state)
+        moves.enabled = true
+        trace.update(false)
+        json.load_file = plain_load
+        assert(not trace.active and moves.tap == nil and trace.last and n_frames > 9000, "the recorder did not stop cleanly")
+        local first = saved_tables[TRACE_DIR .. id .. "_c0000.json"]
+        local last_file = saved_tables[string.format("%s%s_c%04d.json", TRACE_DIR, id, n_frames // 600)]
+        assert(first and first.start and first.count == 600 and type(first.frames[#first.frames]) == "string"
+            and first.frames[#first.frames]:find("^F%d+,"), "the first file of a recording")
+        assert(last_file and last_file.last == true and last_file.why == "harness", "the last file of a recording")
+        -- both ways of writing numbers were used, and what is not numbers is there
+        local seen = {}
+        for n = 0, n_frames // 600 do
+            for _, e in ipairs(saved_tables[string.format("%s%s_c%04d.json", TRACE_DIR, id, n)].frames) do
+                if type(e) == "table" then
+                    seen[e.k] = (seen[e.k] or 0) + 1
+                else
+                    if e:find("|P%-?%d") then seen.p9 = true end
+                    if e:find("|Pd") then seen.p17 = true end
+                    if e:find(";pd") then seen.m17 = true end
+                    if e:find(";p%-?%d") then seen.m9 = true end
+                    if e:find(";s[^;|]*:d") then seen.s17 = true end
+                    if e:find(";e") then seen.entered = true end
+                    if e:find("|Eh,t,") then seen.touch = true end
+                    if e:find("|Eh,d,") then seen.damage = true end
+                    if e:find("|S%d+;5y 9[yn]:") then seen.beam = (seen.beam or 0) + 1 end
+                    if e:find("|S%d+;5y 9[yn]:[^/|]+/") then seen.beam_twice = true end
+                    if e:find("|Eh,t,[^,]+,u,3/12,0,0,%d+") then seen.beam_hit = true end
+                    for n in e:gmatch("|S(%d+);") do seen.shell_numbers = math.max(seen.shell_numbers or 0, tonumber(n)) end
+                    if e:find("|H1,1,x") then seen.no_weapon = true end
+                    if e:find("|H1,1,%-1") then seen.invalid_weapon = true end
+                    if e:find("|Eh,t,[^,]+,h,") then seen.own = true end
+                    if e:find("|Eh,t,[^,]+,u,") then seen.stranger = true end
+                    if e:find("|Eh,t,[^,]+,m1,3/12,1,0") then seen.body = true end
+                    if e:find("|Eh,t,[^,]+,m1,3/12,0,0") then seen.not_body = true end
+                    if e:find("|En,dodge,") then seen.dodge = true end
+                    if e:find("|En,nohit,[^,]+,0%.4") then seen.nohit = true end
+                    if e:find(";x") then seen.gone = true end
+                end
+            end
+        end
+        for _, k in ipairs({ "mon", "mv", "act", "cfg", "ctl", "book", "p9", "p17", "m9", "m17", "s17", "entered", "touch",
+            "damage", "dodge", "nohit", "own", "stranger", "body", "not_body", "shell", "no_weapon", "invalid_weapon" }) do
+            assert(seen[k], "the recording has no '" .. k .. "' in it")
+        end
+        assert(seen.ctl == 2 and seen.cfg == 2 and seen.mon == 1, "what was done on the way: " .. seen.ctl .. " " .. seen.cfg)
+        -- the beams: one line per update each, their hitbox read once; my own shell is left out
+        assert(seen.beam and seen.beam > 200 and not seen.beam_twice and seen.beam_hit, "the beam in the recording: "
+            .. tostring(seen.beam) .. " " .. tostring(seen.beam_twice) .. " " .. tostring(seen.beam_hit))
+        assert(seen.shell and seen.shell == seen.shell_numbers and seen.shell >= 10, "every shell is told of once: "
+            .. tostring(seen.shell) .. " " .. tostring(seen.shell_numbers))
+        local owners = {}
+        for n = 0, n_frames // 600 do
+            for _, e in ipairs(saved_tables[string.format("%s%s_c%04d.json", TRACE_DIR, id, n)].frames) do
+                if type(e) == "table" and e.k == "shell" then owners[e.name .. " " .. e.owner] = true end
+            end
+        end
+        assert(owners["em0099_00_shell_laser m1"] and owners["gm000_shell_rock -"] and not next(owners, next(owners, next(owners))),
+            "whose the shells in the recording are")
+        local ended = saved_tables[TRACE_DIR .. id .. "_end.json"]
+        assert(ended and ended.frames == n_frames and ended.log.stats.cue.hits == c.hits, "the end file of a recording")
+        assert(saved_tables[TRACE_DIR .. id .. "_b1_moves_EM0099_00_0.json"]
+            and saved_tables[TRACE_DIR .. id .. "_b1_hitboxes_EM0099_00_0.json"]
+            and saved_tables[TRACE_DIR .. id .. "_b1_answers_" .. wname .. ".json"],
+            "the files the reader read while recording must be kept with the recording")
+        logs[#logs + 1] = string.format("harness: recorded a fight (%s): %d updates, %d landed, %d rolled through, "
+            .. "%d projectiles; cue check: %d hits (%d early, %d late, %d fast, %d none), %d false alarms, %d jumped, "
+            .. "%d withdrawn; recordings right %d of %d", id, n_frames, landed, rolled, shells_hit, c.hits, c.early, c.late,
+            c.fast, c.none, c.false_recording + c.false_learned + c.false_shell, c.jumped, c.withdrawn,
+            geo.ok, geo.n)
+    end)()
+    moves.forget()
+    assert(next(moves.books["EM0099_00_0"].moves) == nil, "forget did not clear the moves")
+    moves.forget_answers()
+    assert(next(moves.answers[wname].acts) == nil, "forget did not clear my own moves")
+    -- a dead monster is dropped
+    st.dead = true
+    tick(11)
+    assert(moves.view == nil, "panel must go away with the monster")
+    moves.draw()
+
+    util.clock, enemy.characters = real.clock, real.chars
+    player.character, player.game_object, player.position = real.character, real.object, real.position
+    moves.label_of = real.label_of
+    logs[#logs + 1] = "harness: move reader ok"
+end
+
+for _ = 1, 100 do run(cb.update); run(cb.frame) end   -- monster list gets built
+assert(notes_drawn > 0, "the on-screen note for a caught killing hit was not drawn")
+-- Picking a variant in the menu: it is stored, and the next spawn asks for it.
+do
+    local real_combo = imgui.combo
+    imgui.combo = function(label, sel, values)
+        if label == "Variant" then
+            assert(sel == 1 and #values == 4, "the variant box must start at 'as the quest's monster'")
+            return true, 3
+        end
+        if label == "Strength: rank" then
+            assert(sel == 1 and #values == 3, "the strength box must start at 'as the quest's monster'")
+            return true, 3                -- rank 10
+        end
+        assert(label ~= "Strength: health / attack", "no list of strengths before a rank is chosen")
+        if label == "Strength floats" then
+            assert(sel == 1 and #values == 4, "the float box must start at 'no'")
+            return true, 3                -- two steps each way
+        end
+        return real_combo(label, sel, values)
+    end
+    local real_slider = imgui.slider_float
+    imgui.slider_float = function(label, v, lo, hi)
+        if label:find("^Health multiplier") then
+            assert(v == 1 and lo == 1.0 and hi == 4.0)
+            return true, 1.52
+        end
+        return real_slider(label, v, lo, hi)
+    end
+    run(cb.ui)
+    imgui.slider_float = real_slider
+    -- rank 10 is chosen now: its strengths show, weakest first, and the one nearest to that of the
+    -- quest's monster (row 5, health 3.5) is the one chosen
+    local listed = false
+    imgui.combo = function(label, sel, values)
+        if label == "Strength: rank" then assert(sel == 3, "the strength box must show rank 10, shows " .. sel) end
+        if label == "Strength: health / attack" then
+            listed = true
+            assert(sel == 3 and #values == 5 and values[1]:find("^health 0.50") and values[3]:find("(row 5)", 1, true),
+                "list of strengths: " .. tostring(sel) .. " " .. tostring(values[1]))
+            return true, 5
+        end
+        return real_combo(label, sel, values)
+    end
+    run(cb.ui)
+    imgui.combo = real_combo
+    assert(listed, "the strengths of the chosen rank were not listed")
+end
+click = true; run(cb.ui); click = false   -- click every button once
+key_down = true; run(cb.update); key_down = false
+for _ = 1, 6000 do run(cb.update); run(cb.frame) end
+run(cb.ui)
+do
+    local stored = saved_tables["PracticeArena/config.json"]
+    assert(stored and stored.spawn_tier == "NORMAL", "the chosen variant was not stored: " .. tostring(stored and stored.spawn_tier))
+    assert(stored.spawn_row_id == "d5a2b307-4244-4e85-b0b1b2b3b4b5b6b7" and stored.spawn_health == 1.5
+        and stored.spawn_float == 2, "the chosen strength was not stored: " .. tostring(stored.spawn_row_id) .. " x"
+        .. tostring(stored.spawn_health) .. " float " .. tostring(stored.spawn_float))
+    local said, asked = false, false
+    for _, l in ipairs(logs) do
+        if l:find("=== SPAWN", 1, true)
+            and l:find("(variant: Tempered; strength: rank 10 grade 4, row 7, floats 2; health x1.50) ===", 1, true) then
+            said = true
+        end
+    end
+    for path, t in pairs(saved_tables) do
+        if path:find("^PracticeArena/spawn_") and type(t) == "table" and type(t.request) == "table"
+            and t.request.tier_asked == "NORMAL" and t.request.tier == 17 and t.ok == true
+            and t.request.row_asked == 7 and t.request.float == 2 and t.appeared.scaled and t.appeared.scaled.k == 1.5 then
+            asked = true
+        end
+    end
+    assert(said, "the spawn from the menu did not name the chosen variant and strength")
+    assert(asked, "the spawn from the menu did not ask the game for the chosen variant and strength")
+    logs[#logs + 1] = "harness: variant from the menu ok"
+end
+
+-- Flatten v2, success path: every collider now looks like a stage terrain collider.
+do
+    local flatten = require("practice_arena.flatten")
+    local scenery_path = "MainContents/Field/FieldScenes/st401/st401_master_Body/Environment_Master/DrawGrid/x"
+    RET.get_Path = function() return scenery_path end
+    RET.get_ResourcePath = function() return "System/Collision/Filter/Terrain/TerrainGround_Default.cfil" end
+    RET.get_UpdateShape = function() return false end
+    -- colliders remember their enabled flag, so the read-back check is real
+    local enabled = setmetatable({}, { __mode = "k" })
+    RET.set_Enabled = function(self, flag) enabled[self] = flag end
+    RET.get_Enabled = function(self)
+        if enabled[self] == nil then return true end
+        return enabled[self]
+    end
+    -- one Colliders component with three colliders that keep their identity
+    local the_cols = mock("Colliders")
+    local three = { mock("col"), mock("col"), mock("col") }
+    RET.getCollidersCount = function() return 3 end
+    RET.getColliders = function(self, i) return three[i + 1] end
+    local real_find = sdk.call_native_func
+    local scene_obj = { call = function(_, sig) return { get_elements = function() return { the_cols } end } end }
+    sdk.call_native_func = function() return scene_obj end
+
+    local rep = flatten.apply(7.5, 300)
+    assert(not rep.refused, "flatten refused: " .. tostring(rep.refused))
+    assert(#rep.errors == 0, "flatten errors: " .. tostring(rep.errors[1]))
+    assert(#rep.boxed == 1 and #rep.disabled == 2, "expected 1 box + 2 disabled, got " .. #rep.boxed .. "/" .. #rep.disabled)
+    assert(rep.still_enabled == nil, "a collider stayed enabled")
+    local on = 0
+    for _, c in ipairs(three) do if RET.get_Enabled(c) then on = on + 1 end end
+    assert(on == 1, "exactly the boxed collider must be enabled, got " .. on)
+    assert(flatten.active and flatten.top_y == 7.5)
+    assert(flatten.apply(7.5, 300).refused, "second flatten must be refused")
+    -- map reload detection: same colliders -> still there; all new -> gone
+    assert(flatten.still_there() == true, "colliders must be reported as still there")
+    local old_three = three
+    three = { mock("col"), mock("col"), mock("col") }
+    assert(flatten.still_there() == false, "a reloaded map must be noticed")
+    three = old_three
+    assert(flatten.still_there() == true)
+    -- visuals while flat: one floor candidate (2 x 0.2 x 4 m), hide, grid, undo
+    local visual = require("practice_arena.visual")
+    assert(visual.collect_candidates() == 1, "expected one floor candidate")
+    visual.use_custom = false
+    assert(visual.spawn_floor(flatten.top_y, flatten.center, 150), "floor not spawned")
+    assert(visual.floor and visual.floor.top_y == 7.5)
+    assert(visual.floor.custom == false, "stand-in floor expected while use_custom is off")
+    -- custom floor: mesh ready -> used; mesh never ready -> falls back
+    visual.use_custom = true
+    RET.get_MeshReady = function() return true end
+    assert(visual.spawn_floor(7.5, flatten.center, 150) and visual.floor.custom, "custom floor not used")
+    visual.check_floor()
+    assert(visual.floor.checked, "ready custom floor must pass the check")
+    RET.get_MeshReady = function() return false end
+    assert(visual.spawn_floor(7.5, flatten.center, 150) and visual.floor.custom)
+    for _ = 1, 40 do visual.check_floor() end
+    assert(visual.floor and visual.floor.custom == false, "unready custom floor must fall back")
+    assert(visual.use_custom == false)
+    visual.cycle(1)
+    assert(visual.floor, "floor lost after cycling")
+    check_json(visual.describe_floor(), "floor description")
+    local hide = visual.make_hide_job()
+    for _ = 1, 50 do if hide() == nil then break end end
+    assert(#visual.hidden == 1, "expected one hidden object, got " .. #visual.hidden)
+    assert(visual.show_scenery() == 1)
+    -- sky platform: the (root, unanchored) stage object is moved down, not hidden
+    local moved_to
+    RET.set_Position = function(self, pos) moved_to = pos end
+    RET.get_StaticMesh = function() return true end
+    RET.get_WorldAABB = RET.get_ModelLocalAABB
+    RET.get_BoundingAabb = RET.get_ModelLocalAABB
+    local dropjob = visual.make_scenery_job(100)
+    for _ = 1, 50 do if dropjob() == nil then break end end
+    assert(#visual.dropped == 1 and #visual.hidden == 0, "expected 1 moved / 0 hidden, got " .. #visual.dropped .. "/" .. #visual.hidden)
+    assert(moved_to and moved_to.y == 5 - 100, "scenery not moved down by 100 m")
+    assert(#visual.unstatic == 1, "static flag not cleared")
+    assert(flatten.plane_height() == 0.1, "plane height reading")
+    assert(visual.show_scenery() == 1 and moved_to.y == 5, "scenery position not restored")
+    -- game logic (enemy layout points...) is never moved, or new monsters appear far below the floor
+    scenery_path = "MainContents/Field/FieldScenes/st401/st401_Layout_Loaded/st401_Loaded_Enemy"
+    moved_to = nil
+    dropjob = visual.make_scenery_job(300)
+    for _ = 1, 50 do if dropjob() == nil then break end end
+    assert(#visual.dropped == 0 and moved_to == nil, "a game-logic object was moved")
+    assert(visual.show_scenery() == 1)
+    -- the big map's own ground (hills, cliffs): moved with the scenery, and in "hidden" mode moved
+    -- out of sight, because switching its drawing off does nothing
+    scenery_path = "MainContents/Field/FieldScenes/st100/a03/Ground_03"
+    moved_to = nil
+    dropjob = visual.make_scenery_job(300)
+    for _ = 1, 50 do if dropjob() == nil then break end end
+    assert(#visual.dropped == 1 and moved_to and moved_to.y == 5 - 300, "the terrain must move with the scenery")
+    assert(visual.show_scenery() == 1 and moved_to.y == 5)
+    dropjob = visual.make_scenery_job(0)
+    for _ = 1, 50 do if dropjob() == nil then break end end
+    assert(#visual.dropped == 1 and #visual.hidden == 0 and moved_to.y == 5 - 5000,
+        "hidden mode: the terrain must be moved out of sight")
+    assert(visual.show_scenery() == 1 and moved_to.y == 5, "terrain position not restored")
+    scenery_path = "MainContents/Field/FieldScenes/st401/st401_master_Body/Environment_Master/DrawGrid/x"
+    -- the edge line: one flat bar per piece of the outline
+    local square = { { x = 0, z = 0 }, { x = 10, z = 0 }, { x = 10, z = 10 }, { x = 0, z = 10 } }
+    assert(visual.spawn_bounds(square, 7.5, 0.6) == 4 and #visual.bars == 4, "edge line not drawn")
+    RET.get_AxisZ = function() return vec(1, 0, 0) end   -- every bar claims to point along x
+    visual.bar_turn = nil
+    assert(visual.spawn_bounds(square, 7.5, 0.6) == 4)
+    assert(visual.bar_status:find("could not be turned", 1, true), "bars that cannot be turned must be reported")
+    RET.get_AxisZ = nil
+    assert(visual.remove_bounds() == 4 and #visual.bars == 0)
+    -- an anchored object (it has a Colliders component) is hidden instead of moved
+    RET.getComponent = function() return mock("anchor") end
+    dropjob = visual.make_scenery_job(100)
+    for _ = 1, 50 do if dropjob() == nil then break end end
+    assert(#visual.dropped == 0 and #visual.hidden == 1, "anchored object must be hidden, not moved")
+    RET.getComponent = function() return nil end
+    visual.grid = true
+    visual.draw_grid({ x = 10, y = 5, z = 20 }, 7.5)
+    assert(visual.show_scenery() == 1)
+    visual.remove_floor()
+    assert(visual.floor == nil)
+    assert(flatten.restore() == 3, "restore count mismatch")
+    for _, c in ipairs(three) do assert(RET.get_Enabled(c), "collider not re-enabled by restore") end
+    assert(not flatten.active)
+    -- forget: after a reload nothing is restored and nothing is touched
+    assert(not flatten.apply(7.5, 300).refused and flatten.active)
+    assert(visual.spawn_floor(7.5, flatten.center, 150))
+    flatten.forget()
+    visual.forget()
+    assert(not flatten.active and visual.floor == nil and flatten.restore() == 0)
+    for _, c in ipairs(three) do RET.set_Enabled(c, true) end
+    -- the job, quick path: plane exactly at the hunter's feet (y = 5), no measuring
+    local job = flatten.make_job("quick", { auto_height = false, sky_height = 0, half_xz = 300 })
+    local steps = 0
+    for _ = 1, 200 do
+        steps = steps + 1
+        if job() == nil then break end
+    end
+    assert(flatten.active, "quick path did not flatten")
+    assert(math.abs(flatten.top_y - 5.01) < 1e-6, "quick path: plane must be at the hunter's feet, got " .. tostring(flatten.top_y))
+    assert(steps < 30, "quick path took " .. steps .. " updates")
+    assert(flatten.restore() == 3)
+    -- the job, measured path: auto height + diagnose
+    job = flatten.make_job("slow", { auto_height = true, sky_height = 0, half_xz = 300, diagnose = true })
+    steps = 0
+    for _ = 1, 5000 do
+        steps = steps + 1
+        if job() == nil then break end
+    end
+    assert(flatten.active and steps > 60, "measured path did not run (" .. steps .. " updates)")
+    assert(math.abs(flatten.top_y - 5.03) < 1e-6, "auto height: expected 4.98 + 0.05, got " .. tostring(flatten.top_y))
+    assert(flatten.restore() == 3)
+    check_json(rep, "flatten report")
+    sdk.call_native_func = real_find
+    logs[#logs + 1] = "harness: flatten v2 success path ok"
+end
+
+-- The look for the edge of a map: every kind of ray, all around, from every origin; and the ground.
+do
+    local scan = require("practice_arena.scan")
+    local probe = scan.make_edge_probe_job("harness", { { x = 1, y = 2, z = 3 }, { x = 30, y = 2, z = -9 } })
+    local steps = 0
+    for _ = 1, 5000 do
+        steps = steps + 1
+        if probe() == nil then break end
+    end
+    local e = saved_tables["PracticeArena/edge_harness.json"]
+    assert(e and steps > 30 and steps < 400, "the edge probe must take a moment, not for ever: " .. steps .. " updates")
+    assert(#e.errors == 0 and #e.types == #ENUM_NAMES and e.dirs == 72 and #e.origins == 2, "every kind of ray: " .. #e.types)
+    for _, t in ipairs(e.types) do
+        assert(#t.rings == 4 and #t.hit == 4 and #t.down == 2 and not t.error, t.name .. ": two origins at two heights")
+        local n = 0
+        for _ in t.rings[1]:gmatch("[^,]+") do n = n + 1 end
+        assert(n == 72 and t.rings[1]:find("^%d+%.%d,"), t.name .. ": 72 distances, got " .. n)
+    end
+    assert(#e.objects >= 1 and #e.floors == 2 and e.floors[1].name == "TERRAIN_PLAYER" and e.floors[2].name == "TERRAIN_EM_BOSS")
+    -- (the game of this harness has no ray of the monsters' own: that is said, and the job goes on)
+    local f = e.floors[1]
+    assert(f.size == 111 and #f.rows == 111 and f.row == nil and not f.error, f.name .. ": the ground, row by row")
+    local n = 0
+    for _ in f.rows[111]:gmatch("[^,]+") do n = n + 1 end
+    assert(n == 111 and f.rows[1]:find("^5%.0,"), f.name .. ": " .. f.rows[1]:sub(1, 20))
+    assert(e.floors[2].error == "no such kind of ray" and #e.floors[2].rows == 0)
+    check_json(e, "edge probe")
+end
+
+-- The same from the menu: the monster that is asked for does not come, so the one that made room
+-- for it is brought back - and a click during the waiting is not lost.
+do
+    local spawn = require("practice_arena.spawn")
+    local logs_before = #logs
+    local function logged(text)
+        for i = logs_before + 1, #logs do
+            if logs[i]:find(text, 1, true) then return true end
+        end
+        return false
+    end
+    local real_button, real_wait = imgui.button, spawn.WAIT_SECONDS
+    local function click_spawn()
+        imgui.button = function(label) return label == "SPAWN (replaces the current monster)" end
+        run(cb.ui)
+        imgui.button = real_button
+    end
+    spawn.WAIT_SECONDS = 0.05
+    world.stable, world.no_show = true, true
+    click_spawn()
+    for _ = 1, 400000 do
+        run(cb.update)
+        if logged("asked the game for") then world.count = 0 end -- the old monster is gone by now
+        if logged("bringing ") then break end
+    end
+    assert(logged("did not appear within 0 s: the game does not bring it to this map") and logged("bringing EM"),
+        "a monster that does not come: the one before it must be brought back\n" .. table.concat(logs, "\n", math.max(1, #logs - 12)))
+    world.no_show, world.count = nil, nil
+    for _ = 1, 400000 do
+        run(cb.update)
+        if logged(" is here (HP") then break end
+    end
+    assert(logged(" - brought back ===") and logged(" is here (HP") and spawn.last_result.ok == true,
+        "the monster that was there before must be back: " .. tostring(spawn.last_result and spawn.last_result.text))
+    -- a second request while the first one waits for its monster: the first is given up, the second runs
+    spawn.WAIT_SECONDS = 600
+    world.no_show = true
+    logs_before = #logs
+    click_spawn()
+    for _ = 1, 400000 do
+        run(cb.update)
+        if logged("asked the game for") then break end
+    end
+    assert(logged("asked the game for") and not logged("FAILED"))
+    world.no_show, world.count = nil, 0     -- (the monster that made room is gone)
+    click_spawn()
+    for _ = 1, 400000 do
+        run(cb.update)
+        if logged("given up: ") then world.count = nil end
+        if logged(" is here (HP") then break end
+    end
+    assert(logged("given up: another monster was asked for") and logged(" is here (HP") and not logged("still working"),
+        "a request made while another waits for its monster must take its place")
+    assert(not logged("bringing "), "a request that was given up for another brings nothing back")
+    spawn.WAIT_SECONDS = real_wait
+    world.stable, world.items = nil, nil
+    for i = 1, #logs do logs[i] = logs[i]:gsub("spawn FAILED:", "spawn failed, as the test wants:") end
+end
+
+run(cb.save)
+run(cb.reset)
+
+local trace_files = {}
+for path, t in pairs(saved_tables) do
+    if path:sub(1, #TRACE_DIR) == TRACE_DIR then trace_files[path:sub(#TRACE_DIR + 1)] = t end
+end
+return { saved = saved, logs = logs, trace = trace_files }

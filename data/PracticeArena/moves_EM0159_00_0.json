@@ -1,0 +1,16 @@
+{
+    "monster": "EM0159_00_0",
+    "moves": {
+        "0/0": {
+            "name": "SysIdle",
+            "pts": null,
+            "starts": 5
+        },
+        "0/21": {
+            "name": "Dash",
+            "pts": null,
+            "starts": 36
+        }
+    },
+    "version": 1
+}

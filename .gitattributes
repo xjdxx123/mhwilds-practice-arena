@@ -1,0 +1,7 @@
+* text=auto eol=lf
+# data the game wrote: kept byte for byte
+*.json -text
+*.pak binary
+*.mesh.* binary
+*.mdf2.* binary
+*.zip binary
