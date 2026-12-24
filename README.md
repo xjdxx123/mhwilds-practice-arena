@@ -18,7 +18,7 @@ English summary: a REFramework script mod for Monster Hunter Wilds (Steam). It f
   - 靠"挨打"学习：飞行道具、延迟爆炸这类目前只能靠被命中的时刻来记。
   - 会学习你自己各种回避动作的无敌时间（按武器分别记录）。
   - 每次被命中后会统计"提示提前了多久"，用来衡量预判准不准。
-- **战斗录制与离线回放（开发用）**：把预判用到的原始数据逐帧录下来，可以在游戏外用同一份预判代码回放，改逻辑后不用重新打就能对比效果。
+- **战斗录制与离线回放（开发用，默认关闭）**：把预判用到的原始数据逐帧录下来，可以在游戏外用同一份预判代码回放，改逻辑后不用重新打就能对比效果。正常游玩和学习新怪的招式都不需要它；要用时在 `Move reader` 里勾选 `Record my fights`，每分钟约写 0.5 MB。
 
 ## 安装
 
@@ -42,7 +42,7 @@ English summary: a REFramework script mod for Monster Hunter Wilds (Steam). It f
 1. 进游戏，接一个竞技场任务（或任何有大型怪的任务）进入地图。
 2. 按 `Insert` 打开 REFramework 菜单，展开 `Script Generated UI` → `Practice Arena (dev)`。
 3. 按 `F8` 进入练习模式。在 `Monsters` 里选怪，点 `SPAWN`。
-4. `Move reader` 里可以开关招式预判和录制。
+4. `Move reader` 里可以开关招式预判和录制（录制默认关闭）。
 
 默认按键：`F6` 准备，`F7` 重开，`F8` 进入 / 退出练习模式。
 
@@ -105,5 +105,7 @@ python tools/replay/replay.py --dir recordings
 **Use**: enter a quest map (an arena quest works best), open the REFramework menu (`Insert`) → `Script Generated UI` → `Practice Arena (dev)`. `F8` enters / leaves practice mode, `F7` restarts the fight with a fresh monster, `F6` heals, sharpens and buffs.
 
 **Status**: development build. Verified in the game: flat floor, spawning (variant, strength, health multiplier), reset, buffs, no-faint guard, the move reader, the fight recorder and its offline playback. Known gaps: the orange outline of the arena is wrong, projectiles and beams have no position check yet (many false cues), some monsters do not appear on some maps, and game updates will likely break the mod. It only touches the running game's memory, never the save. Single-player use only.
+
+**Fight recorder**: off by default. Playing and learning a monster's moves do not need it; it is for work on the timing logic. Tick `Record my fights` under `Move reader` to switch it on (about 0.5 MB a minute).
 
 **Develop**: `python tools/smoke/run_smoke.py` runs every script against a fake REFramework and replays recorded fights (needs `lupa`); `python tools/replay/replay.py --dir recordings` plays a recorded fight through the move reader outside the game.

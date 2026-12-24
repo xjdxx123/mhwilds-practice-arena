@@ -2073,6 +2073,11 @@ do
     -- (in a function of its own: a Lua function can have 200 local variables, and this one is full)
     ;(function()
         local trace = require("practice_arena.trace")
+        -- up to here the script ran with nothing saved: recording is off then, nothing was recorded
+        assert(not trace.active and trace.last == nil, "nothing may be recorded before it is asked for")
+        for path in pairs(saved_tables) do
+            assert(not path:find(TRACE_DIR, 1, true), "nothing may be recorded before it is asked for: " .. path)
+        end
         moves.save_all()
         local plain_load = json.load_file
         json.load_file = function(path) return deep_copy(saved_tables[path]) end -- the reader's files, as in the game
@@ -2429,6 +2434,38 @@ end
 
 for _ = 1, 100 do run(cb.update); run(cb.frame) end   -- monster list gets built
 assert(notes_drawn > 0, "the on-screen note for a caught killing hit was not drawn")
+-- Recording fights is for whoever works on the timing logic: with nothing saved, it is off.
+do
+    local real_checkbox, shown = imgui.checkbox, nil
+    imgui.checkbox = function(label, v)
+        if label:find("^Record my fights") then
+            assert(shown == nil, "the box for recording fights is in the menu twice")
+            shown = v
+        end
+        return real_checkbox(label, v)
+    end
+    run(cb.ui)
+    assert(shown == false, "with nothing saved, fights must not be recorded; the menu shows " .. tostring(shown))
+    local trace = require("practice_arena.trace")
+    assert(not trace.active and trace.state == "off", "the recorder must be off: " .. tostring(trace.state))
+    -- ... and ticked in the menu it is on: from here on the script itself runs the recorder
+    local tick_it = true
+    imgui.checkbox = function(label, v)
+        if label:find("^Record my fights") then
+            if tick_it then return true, true end
+            shown = v
+        end
+        return real_checkbox(label, v)
+    end
+    shown = nil
+    run(cb.ui)
+    tick_it, shown = false, nil
+    run(cb.ui)
+    imgui.checkbox = real_checkbox
+    assert(shown == true, "ticked in the menu, the box must stay ticked: " .. tostring(shown))
+    cb.recorded_before = trace.last and trace.last.id or "-"   -- (looked at again when the script has run for a while)
+    logs[#logs + 1] = "harness: fights are not recorded unless asked for"
+end
 -- Picking a variant in the menu: it is stored, and the next spawn asks for it.
 do
     local real_combo = imgui.combo
@@ -2482,6 +2519,14 @@ run(cb.ui)
 do
     local stored = saved_tables["PracticeArena/config.json"]
     assert(stored and stored.spawn_tier == "NORMAL", "the chosen variant was not stored: " .. tostring(stored and stored.spawn_tier))
+    -- recording was ticked in the menu further up: that is stored, and the script has recorded since
+    do
+        local trace = require("practice_arena.trace")
+        local now = trace.active and trace.active.id or (trace.last and trace.last.id) or "-"
+        assert(stored.record == true, "the tick at 'Record my fights' was not stored: " .. tostring(stored.record))
+        assert(cb.recorded_before and now ~= cb.recorded_before, "ticked in the menu, the script must record by itself: "
+            .. tostring(trace.state))
+    end
     assert(stored.spawn_row_id == "d5a2b307-4244-4e85-b0b1b2b3b4b5b6b7" and stored.spawn_health == 1.5
         and stored.spawn_float == 2, "the chosen strength was not stored: " .. tostring(stored.spawn_row_id) .. " x"
         .. tostring(stored.spawn_health) .. " float " .. tostring(stored.spawn_float))

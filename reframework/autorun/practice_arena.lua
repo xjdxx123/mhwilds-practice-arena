@@ -82,8 +82,9 @@ local function load_config()
     cfg.move_auto = flag(saved.move_auto, true)
     cfg.move_hitbox = flag(saved.move_hitbox, true)
     cfg.move_check = flag(saved.move_check, true)
-    -- write every fight down for playing it back outside the game (trace.lua)
-    cfg.record = flag(saved.record, true)
+    -- write every fight down for playing it back outside the game (trace.lua). Off unless asked for:
+    -- it is of use to whoever works on the timing logic, and costs about half a megabyte a minute
+    cfg.record = flag(saved.record, false)
     -- look for projectiles and beams and read their hitboxes (shells.lua; nothing uses them yet)
     cfg.move_shells = flag(saved.move_shells, true)
     cfg.show_bounds = flag(saved.show_bounds, true)
