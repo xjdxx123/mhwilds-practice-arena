@@ -1985,6 +1985,73 @@ do
     h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(2)
     tick(1)
     assert(roll.ok_n == 1 and math.abs(roll.ok_max - 0.1) < 0.03, "evaded hit not noted: " .. tostring(roll.ok_max))
+    -- An attack that passes through me AFTER the counter has caught one says nothing about how long
+    -- the counter protects (seen in the game: a mod that shields the hunter after a catch made
+    -- Foresight Slash look good for 1.4 s). Only the catch counts.
+    do
+        local keep = {}
+        for k, v in pairs(fs) do keep[k] = v end
+        keep.from = {}
+        for k, v in pairs(fs.from) do keep.from[k] = v end
+        local feedback, n_events = moves.feedback, #moves.hero_events
+        hst.idx = 44; tick(80)                -- (more than a second since anything hit me)
+        hst.idx = 20; tick(2)
+        h_nohit.pre({ 0, hunter, 0.4 })
+        tick(10)
+        h_mikiri.pre({ 0, hunter, hit_from(em_obj), 1 })
+        tick(70)                              -- 1.2 s later the attack still touches me, and passes
+        h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(2)
+        tick(1)
+        assert(fs.ok_n == 2 and fs.ok_max < 0.3 and fs.catch_n == 2 and fs.catch_max == fs.ok_max,
+            "a pass after a catch must not stretch the counter: " .. tostring(fs.ok_n) .. " " .. tostring(fs.ok_max))
+        -- A window that was stretched that way before is taken back, once three fresh catches all came
+        -- much earlier ...
+        local function catch_once(wait)
+            hst.idx = 44; tick(5)
+            hst.idx = 20; tick(2 + (wait or 0))
+            h_mikiri.pre({ 0, hunter, hit_from(em_obj), 1 })
+            tick(1)
+        end
+        local log_n = #logs
+        fs.ok_max, fs.catch_n, fs.catch_max = 1.39, 0, nil
+        for i = 1, 3 do
+            catch_once(i == 1 and 8 or 0)     -- the first of them comes latest
+            assert((fs.ok_max == 1.39) == (i < 3), "taken back with the third catch, not before: catch " .. i
+                .. ", " .. tostring(fs.ok_max))
+        end
+        assert(fs.catch_n == 3 and fs.ok_max == fs.catch_max and fs.ok_max > 0.1 and fs.ok_max < 0.25,
+            "taken back to the latest of the catches: " .. tostring(fs.ok_max))
+        local told = false
+        for i = log_n + 1, #logs do
+            if logs[i]:find("MikiriSlash was remembered to protect until 1.39 s", 1, true) then told = true end
+        end
+        assert(told, "taking a window back must be said in the log")
+        -- ... while a window that fits its catches is left alone
+        fs.ok_max = 0.5
+        catch_once()
+        assert(fs.ok_max == 0.5 and fs.catch_n == 4, "a window of half a second must be believed: " .. tostring(fs.ok_max))
+        -- the game's own catches are kept in the file and read from it again
+        moves.save_all()
+        local file = saved_tables["PracticeArena/answers_" .. wname .. ".json"]
+        assert(file and file.acts["1/20"].catch_n == 4 and file.acts["1/20"].catch_max == fs.catch_max,
+            "the catches must be saved with my own moves")
+        local plain_load = json.load_file
+        json.load_file = function(path) return deep_copy(saved_tables[path]) end
+        moves.answers[wname] = nil
+        tick(2)
+        json.load_file = plain_load
+        ab = moves.answers[wname]
+        assert(ab and ab.acts["1/20"] ~= fs and ab.acts["1/20"].catch_n == 4
+            and ab.acts["1/20"].catch_max == fs.catch_max and ab.acts["1/50"].ok_n == 1,
+            "the catches must be read from the file again")
+        fs, roll = ab.acts["1/20"], ab.acts["1/50"]
+        -- (what follows knows this move as the first test left it)
+        for k in pairs(fs) do fs[k] = nil end
+        for k, v in pairs(keep) do fs[k] = v end
+        moves.feedback = feedback
+        while #moves.hero_events > n_events do table.remove(moves.hero_events) end
+        hst.idx = 44; tick(80)
+    end
     -- guarding: the game reports each guarded hit with its reaction level; a "just" one is a perfect guard
     local h_guard, h_apply = hooks["useGuardStamina"], hooks["applyDamage"]
     assert(h_guard and h_apply and hooks["requestUseSlidingStamina"] and hooks["set_ParryDamageReduceRate"],

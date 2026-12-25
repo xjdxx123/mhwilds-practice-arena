@@ -103,6 +103,12 @@ local OFF_MAX = 0.25       -- a recording that has that hit this much (s) earlie
 local DOWN_TIME = 2.5     -- after a hit that hurt, attacks pass through me for about this long
 local RESULT_SUCCESS, RESULT_PASS = 0, 2 -- app.Hit.RESULT
 local ASSUMED_WINDOW = 0.25 -- length of a protection whose end is not known yet
+-- The window of a counter (Foresight Slash ...) is remembered as its earliest and its latest catch.
+-- Up to version 11 an attack that passed through the hunter AFTER the counter had caught one was
+-- taken for a catch as well; with a mod that shields the hunter after a catch, that made Foresight
+-- Slash look good for 1.4 s instead of 0.5 s. Such a remembered end is taken back: once this many
+-- fresh catches are known and all of them came more than this much earlier than the remembered end.
+local HEAL_CATCHES, HEAL_GAP = 3, 0.5
 
 -- "lead" = how long before the hit the button has to be pressed. These
 -- defaults are estimates, not measured frame data; the menu has a slider.
@@ -169,7 +175,7 @@ M.pass_seen = {}          -- "weapon:key" -> { name, n, min, max }: attacks that
 M.probe = {}              -- field-by-field copies of damage data around hits
 M.research_types = {}     -- class names worth a type dump (guard / slide / dodge actions)
 -- Raised whenever the timing logic changes: a recorded fight says which one made its numbers.
-M.VERSION = 11
+M.VERSION = 12
 -- The fight recorder (trace.lua) sets this while it records: functions that are told everything
 -- the reader reads from the game, as it reads it. Nothing else changes while it is set.
 M.tap = nil
@@ -774,6 +780,8 @@ local function answer_book(weapon)
                     uses = tonumber(a.uses) or 0, from = from,
                     begin_n = tonumber(a.begin_n) or 0, begin_at = tonumber(a.begin_at), len = tonumber(a.len),
                     ok_n = tonumber(a.ok_n) or 0, ok_min = tonumber(a.ok_min), ok_max = tonumber(a.ok_max),
+                    -- catches the game itself announced (ok_* has the evaded hits of a roll in it, too)
+                    catch_n = tonumber(a.catch_n) or 0, catch_max = tonumber(a.catch_max),
                 }
             end
         end
@@ -1462,7 +1470,7 @@ local function current_answer(create)
     local a = book.acts[me.key]
     if not a then
         if not create then return nil end
-        a = { name = me.name, uses = 0, from = {}, begin_n = 0, ok_n = 0 }
+        a = { name = me.name, uses = 0, from = {}, begin_n = 0, ok_n = 0, catch_n = 0 }
         book.acts[me.key] = a
     end
     if create and not me.counted then
@@ -1536,6 +1544,14 @@ local function process_notes()
                     a.ok_n = a.ok_n + 1
                     a.ok_min = a.ok_min and math.min(a.ok_min, age) or age
                     a.ok_max = a.ok_max and math.max(a.ok_max, age) or age
+                    a.catch_n = (a.catch_n or 0) + 1
+                    a.catch_max = a.catch_max and math.max(a.catch_max, age) or age
+                    if a.catch_n >= HEAL_CATCHES and a.ok_max > a.catch_max + HEAL_GAP then
+                        util.log(string.format("move reader: %s was remembered to protect until %.2f s after its start, "
+                            .. "but none of its last %d catches came later than %.2f s: taken back to that",
+                            a.name or me.key, a.ok_max, a.catch_n, a.catch_max))
+                        a.ok_max = a.catch_max
+                    end
                     a.kind = "counter"
                     book.dirty = true
                     set_feedback(string.format("OK   %s caught the hit %.2f s after it started", a.name or me.key, age))
@@ -1653,9 +1669,11 @@ local function process_hits()
             if age > ps.max then ps.max = age end
         end
         if ev.kind == "touch" and ev.result == RESULT_PASS and tr and not own and me.seen.begin
+            and not me.seen.mikiri and not me.seen.guard_ok
             and ev.t - (me.hit_t or -10) > 1.0 then
             -- the attack reached the hunter during an evasive move and did nothing:
-            -- that is how long the move protects
+            -- that is how long the move protects. (Not once the move has caught or guarded an attack:
+            -- what passes after that is no sign of the move's own timing.)
             local a, abook = current_answer(false)
             local age = ev.t - me.t0
             if a and age >= 0 and age < 2 then
