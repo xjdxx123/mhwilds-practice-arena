@@ -12,7 +12,7 @@ English summary: a REFramework script mod for Monster Hunter Wilds (Steam). It f
 - **刷任意大型怪**：从列表里选怪，可选普通 / 历战 / 历战王，可选强度（游戏难度表里的档位）、血量浮动和额外血量倍率。新怪会替换当前的怪。
 - **快速重开**：`F7` 把同一只怪重新刷一只，并给猎人回满。
 - **快速准备**：`F6` 回血、磨刀、上 buff（鬼人药、硬化药、种子、粉尘等，可勾选）。
-- **不会猫车**：练习模式里致命一击只留 1 血并回满。也可以勾选"怪物不死"。
+- **不会猫车**：练习模式里致命一击只留 1 血并回满。也可以勾选"怪物不死"。菜单里还有一个默认关闭的选项，让不猫车在不进练习模式的普通任务里也生效（地图保持原样）。
 - **招式预判（Move reader）**：屏幕上显示怪当前的招式和一条时间线，在该闪避 / 防御 / 见切的时刻给出提示。
   - 靠"看"学习：读取怪每一招的攻击判定框，不用挨打也能学会；会按你站的位置计算判定什么时候到你身上。
   - 靠"挨打"学习：飞行道具、延迟爆炸这类目前只能靠被命中的时刻来记。
@@ -46,6 +46,16 @@ English summary: a REFramework script mod for Monster Hunter Wilds (Steam). It f
 
 默认按键：`F6` 准备，`F7` 重开，`F8` 进入 / 退出练习模式。
 
+### 竞技场里刷不出来的怪（Zoh Shia、Jin Dahaad）
+
+游戏不把这两只怪带到竞技场，mod 刷不出来。要练它们：接它们自己的任务，进图后**不按 `F8`**，然后
+
+- 招式预判照常工作（它不依赖练习模式）；
+- 勾选 `Monsters` 里的 `Monster cannot die`，怪的血量低于 25% 会自动回满；
+- 勾选 `No fainting` 下面的第二个选项（`... also without practice mode`），猎人就不会猫车。
+
+发布包里没有这两只怪的招式数据，要边打边学。
+
 mod 写出的所有文件都在 `reframework/data/PracticeArena/`。菜单文字是英文，因为 REFramework 默认字体不含中文。
 
 ## 当前状态
@@ -56,7 +66,8 @@ mod 写出的所有文件都在 `reframework/data/PracticeArena/`。菜单文字
 
 - 橙色边界线不准：有的地方远超出地图实际范围，地图里的高地没有圈进去。新的测量方式已写好，还没出结果。
 - 飞行道具、热线、气体这类攻击没有位置判定，不管站在哪儿都会提示，误报较多。相关的探测代码已加入，目前只采集数据，不影响提示。
-- 有些怪在某些地图上刷不出来（例如竞技场里的 Zoh Shia）：游戏接受请求但不创建。现在会在 12 秒后放弃并把原来的怪刷回来，这个处理还没在游戏里验证。
+- 有些怪在某些地图上刷不出来（竞技场里的 Zoh Shia 和 Jin Dahaad）：游戏接受请求但不创建。mod 会在 12 秒后放弃并把原来的怪刷回来（这个处理已在游戏里验证）。练这两只怪的办法见上面"竞技场里刷不出来的怪"。
+- "不进练习模式也不猫车"这个选项还没有在游戏里验证。
 - 完美防御、滑铲等动作的判定信号还没找全。
 - 只在竞技场地图（ST401）上做过较多测试。
 - 游戏更新（包括 2027 年的资料片）很可能让 mod 失效。
@@ -103,6 +114,8 @@ python tools/replay/replay.py --dir recordings
 **Install**: get Monster Hunter Wilds (Steam) and a REFramework nightly build that loads `pak_mods` (developed on nightly-01480). Download the zip from [Releases](../../releases) and extract it into the game folder. It holds the scripts (`reframework/autorun`), the grid floor (`pak_mods/practice_arena_floor.pak`) and, optionally, move data that was already learned (`reframework/data/PracticeArena` - skip this part to keep your own).
 
 **Use**: enter a quest map (an arena quest works best), open the REFramework menu (`Insert`) → `Script Generated UI` → `Practice Arena (dev)`. `F8` enters / leaves practice mode, `F7` restarts the fight with a fresh monster, `F6` heals, sharpens and buffs.
+
+**Monsters the arena cannot have** (Zoh Shia, Jin Dahaad - the game does not bring them there): take their own quest and do not press `F8`. The move reader works in any quest; tick `Monster cannot die` under `Monsters`, and the second box under `No fainting` (`... also without practice mode`, off by default) to have the faint guard without practice mode. No move data for these two is included; it is learned as you fight.
 
 **Status**: development build. Verified in the game: flat floor, spawning (variant, strength, health multiplier), reset, buffs, no-faint guard, the move reader, the fight recorder and its offline playback. Known gaps: the orange outline of the arena is wrong, projectiles and beams have no position check yet (many false cues), some monsters do not appear on some maps, and game updates will likely break the mod. It only touches the running game's memory, never the save. Single-player use only.
 

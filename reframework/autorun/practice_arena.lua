@@ -77,6 +77,9 @@ local function load_config()
     cfg.prep_on_reset = flag(saved.prep_on_reset, true)
     cfg.spawn_bare = flag(saved.spawn_bare, false)
     cfg.no_faint = flag(saved.no_faint, true)
+    -- ... also without practice mode: in any quest, with the map left as it is. For monsters the game
+    -- does not bring to the arena (Zoh Shia, Jin Dahaad): they are practised on their own maps.
+    cfg.no_faint_anywhere = flag(saved.no_faint_anywhere, false)
     cfg.move_reader = flag(saved.move_reader, true)
     cfg.move_show_single = flag(saved.move_show_single, true)
     cfg.move_auto = flag(saved.move_auto, true)
@@ -543,8 +546,9 @@ local function game_update()
     end
     spawn.allow_build = cfg.spawn_build == true
     spawn.update()
-    -- a killing hit only leaves 1 HP while practice mode is on
-    revive.enabled = cfg.no_faint == true and flatten.active == true
+    -- a killing hit only leaves 1 HP while practice mode is on - or in any quest, when that was asked for
+    revive.enabled = cfg.no_faint == true and (flatten.active == true or cfg.no_faint_anywhere == true)
+    revive.off_reason = cfg.no_faint ~= true and "switched off" or "practice mode is off"
     revive.update(frame)
     moves.enabled = cfg.move_reader == true
     moves.show_single = cfg.move_show_single == true
@@ -696,6 +700,9 @@ local function draw_practice()
     set_cfg("auto_spawn", changed, v)
     changed, v = imgui.checkbox("No fainting: a killing hit leaves 1 HP, then full health", cfg.no_faint == true)
     set_cfg("no_faint", changed, v)
+    changed, v = imgui.checkbox("... also without practice mode: in any quest, the map stays as it is (single-player only)",
+        cfg.no_faint_anywhere == true)
+    set_cfg("no_faint_anywhere", changed, v)
     imgui.text("Faint guard: " .. revive.status_text())
     changed, v = imgui.combo("Scenery", cfg.scenery_mode,
         { "Hidden (empty sky)", "Pushed down (sky platform)", "Unchanged" })

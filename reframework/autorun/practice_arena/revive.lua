@@ -6,7 +6,8 @@
 -- the field _RequestedTotalDamage (requestDamage) and taken off the health
 -- later, in update(). A hook in front of update() lowers a killing amount to
 -- "current health - 1". Only memory is touched, only for the local hunter,
--- and only while M.enabled is true.
+-- and only while M.enabled is true: in practice mode, or in any quest when the
+-- user asked for that in the menu (the main script decides).
 --
 -- NOT yet confirmed in the real game: M.samples records the first damage
 -- events (requested / health before / health after) to check the idea.
@@ -21,6 +22,7 @@ local HEAL_DELAY = 30     -- game updates between the hit and the refill
 local MAX_SAMPLES = 12
 
 M.enabled = false         -- set by the main script every game update
+M.off_reason = nil        -- ... and, for the menu, why it is off
 M.hook_status = "not installed"
 M.hook_error = nil        -- first error inside the hook, if any
 M.count = 0               -- killing hits caught since the script was loaded
@@ -115,7 +117,7 @@ end
 
 function M.status_text()
     if M.hook_status ~= "watching" then return "not working (" .. M.hook_status .. ")" end
-    local s = M.enabled and "ON" or "off (only works in practice mode)"
+    local s = M.enabled and "ON" or ("off (" .. (M.off_reason or "practice mode is off") .. ")")
     s = s .. "   killing hits caught: " .. M.count
     if M.died_anyway > 0 then
         s = s .. "   FAINTED ANYWAY " .. M.died_anyway .. "x - tell Claude"

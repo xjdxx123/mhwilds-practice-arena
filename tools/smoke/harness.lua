@@ -2771,6 +2771,54 @@ do
     logs[#logs + 1] = "harness: flatten v2 success path ok"
 end
 
+-- No fainting belongs to practice mode - unless it is asked for in any quest: a monster that the game
+-- does not bring to the arena is practised on its own map, which is left as it is.
+do
+    local flatten = require("practice_arena.flatten")
+    local revive = require("practice_arena.revive")
+    assert(not flatten.active, "practice mode must be off here")
+    run(cb.update)
+    assert(revive.enabled == false, "outside practice mode the faint guard must be off")
+    assert(revive.status_text():find("off (practice mode is off)", 1, true), "why it is off: " .. revive.status_text())
+    local real_checkbox, shown, set = imgui.checkbox, {}, {}
+    imgui.checkbox = function(label, v)
+        local which = label:find("without practice mode", 1, true) and "anywhere" or (label:find("^No fainting") and "main")
+        if which then
+            assert(shown[which] == nil, "the box is in the menu twice: " .. label)
+            shown[which] = v
+            if set[which] ~= nil then return true, set[which] end
+        end
+        return real_checkbox(label, v)
+    end
+    local function menu(to)
+        shown, set = {}, to or {}
+        run(cb.ui)
+        set = {}
+        run(cb.update)
+    end
+    menu()
+    assert(shown.main == true and shown.anywhere == false, "with nothing saved: no fainting, in practice mode only")
+    menu({ anywhere = true })
+    assert(revive.enabled == true and revive.status_text():find("^ON"),
+        "asked for in any quest, the guard must be on without practice mode: " .. revive.status_text())
+    menu({ main = false })
+    assert(shown.anywhere == true and revive.enabled == false
+        and revive.status_text():find("off (switched off)", 1, true),
+        "the first box switches the guard off altogether: " .. revive.status_text())
+    menu({ main = true, anywhere = false })
+    imgui.checkbox = real_checkbox
+    assert(revive.enabled == false, "as it was: in practice mode only")
+    assert(not flatten.apply(7.5, 300).refused and flatten.active)
+    run(cb.update)
+    assert(revive.enabled == true, "in practice mode the guard is on as before")
+    assert(flatten.restore() >= 0 and not flatten.active)
+    for _ = 1, 130 do run(cb.update) end
+    local stored = saved_tables["PracticeArena/config.json"]
+    assert(stored and stored.no_faint == true and stored.no_faint_anywhere == false,
+        "both boxes must be stored: " .. tostring(stored and stored.no_faint_anywhere))
+    logs[#logs + 1] = "harness: no fainting outside practice mode ok"
+end
+
 -- The look for the edge of a map: every kind of ray, all around, from every origin; and the ground.
 do
     local scan = require("practice_arena.scan")
