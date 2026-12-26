@@ -2850,9 +2850,10 @@ do
         function o:call(n, i)
             if n == "get_Count" then return self.__v.count or #self.__v.items end
             if n == "get_Item" then return self.__v.items[i + 1] end
+            if n == "get_Length" and self.__td.name:sub(-2) == "[]" then return #self.__v.items end
             error("no such method: " .. n)
         end
-        function o:get_elements() return self.__v.items end
+        function o:get_elements() error("get_elements() does not answer with a Lua table in the game") end
         function o:get_element(i) return self.__v.items[i + 1] end
         return o
     end
@@ -2877,6 +2878,12 @@ do
         obj(entry_t, { key = 7, value = obj(holder_t, { _Name = "seven" }) }, 777),
         obj(entry_t, { key = 9, value = obj(holder_t, { _Name = "nine" }) }, 777),
     } })
+    local single_t = td("System.Single", { "m_value" }, td("System.ValueType"), true)
+    local function floats(list)                       -- an array of numbers in their boxes, with empty places
+        local items = {}
+        for i, x in ipairs(list) do items[i] = obj(single_t, { m_value = x }) end
+        return obj(td("System.Single[]", {}, object_t), { items = items })
+    end
     local manager = obj(manager_t, { _Tracks = obj(list_t, { items = all }), _Ids = obj(ids_t, { items = { 3, 4, 5 } }),
         _Name = "em", _Flag = true, _Character = obj(chara_t, { _Hp = 100 }), _Event = obj(event_t, { _Handlers = 1 }),
         _Holders = obj(dict_t, { _entries = entries, _count = 2, count = 2 }) })
@@ -2894,6 +2901,18 @@ do
     assert(type(w["$id"]) == "number" and w._Self["$again"] == w["$id"] and w._Self._Name == nil,
         "an object met again is not read again: it is named by the number it was given")
     assert(w._Ids["$count"] == 3 and w._Ids["$items"][2] == 4, "an array of numbers")
+    local boxed = tracks.walk(floats({ 40.5, 55 }), 2)
+    assert(boxed["$count"] == 2 and boxed["$items"][1] == 40.5 and boxed["$items"][2] == 55,
+        "an array of numbers in their boxes: the numbers")
+    local holes = obj(td("app.Thing[]", {}, object_t), { items = { obj(holder_t, { _Name = "a" }) } })
+    holes.call = function(_, n) assert(n == "get_Length"); return 3 end
+    local holed = tracks.walk(holes, 2)
+    assert(holed["$count"] == 3 and holed["$items"][1]._Name == "a" and holed["$items"][2] == "<null>"
+        and holed["$items"][3] == "<null>", "an array with empty places: they are said")
+    assert(tracks.hash_name("app.motion_track.AttackCollision_Em") == 1311491576
+        and tracks.hash_name("app.motion_track.ShellCreate") == 553743717
+        and tracks.hash_name("via.effect.script.VFXRangeTrack") == 897506926,
+        "the hash of a track's name, as the game says it (odd and even lengths)")
     assert(w._Character["$type"] == "app.EnemyBossCharacter" and w._Character["$skip"] == true and w._Character._Hp == nil
         and w._Event["$skip"] == true and w._Event._Handlers == nil,
         "a component (the monster itself) and an event are named, not read: they lead away from the tracks")
@@ -2977,27 +2996,116 @@ do
         and not in_list["app.EmCtrl.cOther12"], "the controllers of attacks (wherever they are), and twelve of the others")
 
     -- in a fight
-    local st = { cat = 2, idx = 7, live = 0, sets = {}, motion = 31 }
+    local ATTACK_T = "app.motion_track.AttackCollision_Em"
+    local ATTACK_CTRL = "app.mcAttackCollisionController`1.cAttackCollision<app.motion_track.AttackCollision_Em>"
+    local BOX_SIG = "getSequenceBoxKeyTblByNo(via.motion.SequenceCategory, System.UInt32, via.timeline.ClipBoxKeyDataSet)"
+    local KEY_SIG = "getSequencePropertyKeyTblByNo(via.motion.SequenceCategory, System.UInt32, System.UInt32, "
+        .. "via.timeline.ClipKeyDataSet)"
+    local st = { cat = 2, idx = 7, live = 0, prev = 0, sets = {}, prev_sets = {}, motion = 31 }
+    -- the animations of this monster: the ranges of their track of attack hitboxes (first frame,
+    -- last frame, request set); 34 exists and has none; 32 does not answer by the name of a property
+    local RANGES = { [31] = { { 40, 55, 12 } }, [32] = { { 10, 20, 3 }, { 30, 50, 4 } }, [33] = { { 5, 9, 7 } } }
+    local NAMES = { [31] = "atk_tail", [32] = "atk_bite", [33] = "atk_roar", [34] = "idle" }
+    local NO_NAME = { [32] = true }
+    local function fill_keys(set, motion, prop)
+        local ranges = RANGES[motion]
+        set.valid, set.keys = false, {}
+        if not ranges or (prop ~= "_RequestSetID" and prop ~= "_On") then return false end
+        set.valid, set.ptype = true, prop == "_On" and 1 or 9
+        for i, r in ipairs(ranges) do set.keys[i] = { f = r[1], w = r[2] - r[1], v = prop == "_On" or r[3] } end
+        return true
+    end
+    local function key_set()                          -- a via.timeline.ClipKeyDataSet
+        local o = { valid = false, ptype = 0, keys = {} }
+        function o:add_ref() return self end
+        function o:call(n, i)
+            if n == "get_IsValid" then return self.valid end
+            if n == "get_PropertyType" then return self.ptype end
+            if n == "get_KeyCount" then return #self.keys end
+            if n == "getFrame" then return self.keys[i + 1].f end
+            if n == "getWidth" then return self.keys[i + 1].w end
+            if n == "getUIntValue" then
+                assert(self.ptype == 9, "a number is read only from a property that holds numbers")
+                return self.keys[i + 1].v
+            end
+            if n == "getBoolValue" then
+                assert(self.ptype == 1, "a flag is read only from a property that holds flags")
+                return self.keys[i + 1].v
+            end
+            error("no such method: " .. n)
+        end
+        return o
+    end
+    local function box_set()                          -- a via.timeline.ClipBoxKeyDataSet
+        local o = { valid = false, boxes = {} }
+        function o:add_ref() return self end
+        function o:call(n, i)
+            if n == "get_Valid" then return self.valid end
+            if n == "get_BoxKeyCount" then return #self.boxes end
+            if n == "getFrame" then return self.boxes[i + 1][1] end
+            if n == "getWidth" then return self.boxes[i + 1][2] end
+            error("no such method: " .. n)
+        end
+        return o
+    end
     local layer = obj(td("via.motion.TreeLayer", { "_Weight" }, object_t), { _Weight = 1.0 })
     function layer:get_MotionBankID() return 1 end
     function layer:get_MotionID() return st.motion end
     function layer:get_Frame() return 12.5 end
     function layer:get_EndFrame() return 80 end
-    function layer:get_HighestWeightMotionNode() return obj(td("via.motion.MotionNodeCtrl", {}, object_t), {}) end
+    local box_asked, number_asked = {}, {}
+    local node = obj(td("via.motion.MotionNodeCtrl", {}, object_t), {})
+    function node:call(sig, cat, no, a, b)
+        if sig == "get_MotionBankID" then return 1 end
+        if sig == "get_MotionID" then return st.node_motion or st.motion end
+        if sig == "get_MotionName" then return NAMES[st.motion] end
+        if sig == "get_Frame" then return 12.5 end
+        if sig == "getSequenceTracksCount" then
+            assert(cat == 0, "the category of the controller")
+            return 6
+        end
+        if sig == BOX_SIG then
+            assert(cat == 0 and type(a) == "table" and a.boxes, "the ranges are asked for the way the type dump says")
+            box_asked[#box_asked + 1] = no
+            if no ~= 0 then return false end
+            a.valid, a.boxes = true, {}
+            for i, r in ipairs(RANGES[st.motion]) do a.boxes[i] = { r[1], r[2] - r[1] } end
+            return true
+        end
+        if sig == KEY_SIG then
+            assert(cat == 0 and type(b) == "table" and b.keys, "the keys are asked for the way the type dump says")
+            number_asked[#number_asked + 1] = no .. ":" .. a
+            if no == 0 and a == 0 then return fill_keys(b, st.motion, "_RequestSetID") end
+            return false
+        end
+        error("no such method: " .. tostring(sig))
+    end
+    function layer:get_HighestWeightMotionNode() return node end
     local info_t = td("via.motion.MotionInfo", {}, object_t)
-    local NAMES = { [31] = "atk_tail", [32] = "atk_bite", [33] = "atk_roar" }
+    local name_asked = 0
     local function info(motion)                       -- what the game says about an animation
         local o = obj(info_t, {})
         o.motion = motion
         function o:add_ref() return self end
-        function o:call(n, a, b)
+        function o:call(n, a, b, c)
             if n == "get_BankID" then return 1 end
             if n == "get_MotionID" then return self.motion end
             if n == "get_MotionName" then return NAMES[self.motion] end
             if n == "get_MotionEndFrame" then return 80.0 end
             if n == "get_TracksCount" then return 3 end
             if n == "getTracksCount" then return a == 1 and 2 or (a == 4 and 1 or 0) end
-            if n == "getTracksNameHash" then return a * 1000 + b + self.motion end
+            if n == "getTracksNameHash" then
+                if a == 1 and b == 0 then return RANGES[self.motion] and tracks.hash_name(ATTACK_T) or 111 end
+                return a * 1000 + b + self.motion
+            end
+            if n == "getSequencePropertyKeyTblByNameHash" then
+                name_asked = name_asked + 1
+                assert(type(c) == "table" and c.keys, "a table of keys to fill")
+                if a ~= tracks.hash_name(ATTACK_T) or NO_NAME[self.motion] then return false end
+                if b == tracks.hash_name("_RequestSetID") then return fill_keys(c, self.motion, "_RequestSetID") end
+                if b == tracks.hash_name("_On") then return fill_keys(c, self.motion, "_On") end
+                return false
+            end
             if n:sub(1, 4) == "get_" then return 0 end
             error("no such method: " .. n)
         end
@@ -3005,8 +3113,23 @@ do
     end
     local cached = info(31)
     local ctrl_base = td("app.cMotionTrackControllerBase", { "_Track", "_Start" }, object_t)
-    local hit_ctrl = obj(td("app.EmCtrl.cAttackCollision", {}, ctrl_base),
-        { _Track = obj(attack_t, { _Start = 40, _End = 55, _SetID = 12 }), _Start = 40 })
+    local range_t = td("app.cMotionTrackControllerRangeBase`1.cTrackInfoRange<app.motion_track.AttackCollision_Em>",
+        { "_TrackNo", "_RangeCount", "_StartFrames", "_EndFrames", "_RangeWidths", "_IsFilterFailed" }, object_t)
+    local track_t = td(ATTACK_T, { "_On", "_RequestSetID" }, td("via.motion.Tracks", {}, object_t))
+    local hit_ctrl = obj(td(ATTACK_CTRL, { "_TrackInfos", "_Tracks", "_CurrentNode", "_TrackCount",
+        "<SequenceCategory>k__BackingField" }, ctrl_base),
+        { _Track = obj(attack_t, { _Start = 40, _End = 55, _SetID = 12 }), _Start = 40, _CurrentNode = node, _TrackCount = 1,
+            ["<SequenceCategory>k__BackingField"] = 0 })
+    local function play(motion)                       -- an animation begins: the controller has its ranges at once
+        st.motion = motion
+        local starts, ends, widths = {}, {}, {}
+        for i, r in ipairs(RANGES[motion]) do starts[i], ends[i], widths[i] = r[1], r[2], r[2] - r[1] end
+        hit_ctrl.__v._TrackInfos = obj(td("System.Collections.Generic.List`1<app.cMotionTrackControllerBase.cTrackInfo>", {},
+            object_t), { items = { obj(range_t, { _TrackNo = 0, _RangeCount = #starts, _StartFrames = floats(starts),
+                _EndFrames = floats(ends), _RangeWidths = floats(widths), _IsFilterFailed = false }) } })
+        hit_ctrl.__v._Tracks = obj(td(ATTACK_T .. "[]", {}, object_t), { items = { obj(track_t, { _On = false, _RequestSetID = 0 }) } })
+    end
+    play(31)
     local pos_ctrl = obj(td("app.EmCtrl.cPosAdjust", {}, ctrl_base), { _Start = 3 })
     local active = obj(td("System.Collections.Generic.List`1<app.cMotionTrackControllerBase>", {}, object_t),
         { items = { hit_ctrl, pos_ctrl } })
@@ -3026,9 +3149,10 @@ do
         return {
             getLayer = function(_, i) assert(i == 0); return layer end,
             call = function(_, sig, bank, motion, out)
-                assert(sig == "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)" and bank == 1
+                assert(sig == "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)"
                     and type(out) == "table" and out.__td == info_t, "the game is asked the way its type dump says")
-                asked[#asked + 1] = motion
+                asked[#asked + 1] = bank .. ":" .. motion
+                if bank ~= 1 or not NAMES[motion] then return false end
                 out.motion = motion
                 return true
             end,
@@ -3036,7 +3160,8 @@ do
     end
     function char:get_ColSwitcherComponent()
         return obj(td("app.ColliderSwitcher", {}, object_t), { _AttackActivateRequest_Num = st.live,
-            _AttackActivateRequest_NumPrev = 0, _AttackActivateRequest_SetID = obj(ids_t, { items = st.sets }) })
+            _AttackActivateRequest_NumPrev = st.prev, _AttackActivateRequest_SetID = obj(ids_t, { items = st.sets }),
+            _AttackActivateRequest_SetIDPrev = obj(ids_t, { items = st.prev_sets }) })
     end
     function char:get_MotionTrackManager() return fight end
     function char:get_MotionTrackExternalParamHolder() error("no such thing in this game") end
@@ -3048,25 +3173,37 @@ do
         for _, p in ipairs(saved) do n = n + (p == path and 1 or 0) end
         return n
     end
-    local made_n, saves_at_create = 0, nil
+    local made_n, saves_at_create, sets_made, saves_at_sets = 0, nil, 0, nil
     sdk.create_instance = function(name)
         if name == "via.motion.MotionInfo" then
             made_n = made_n + 1
             saves_at_create = saves_of("PracticeArena/tracks_probe.json")
             return info(0)
         end
+        if name == "via.timeline.ClipKeyDataSet" or name == "via.timeline.ClipBoxKeyDataSet" then
+            sets_made = sets_made + 1
+            saves_at_sets = saves_at_sets or saves_of("PracticeArena/tracks_probe.json")
+            return name == "via.timeline.ClipKeyDataSet" and key_set() or box_set()
+        end
         return real_create(name)
     end
-    local category_t = real_find("via.motion.SequenceCategory")
-    function category_t:get_fields()
-        local out = {}
-        for i, pair in ipairs({ { "Game", 1 }, { "VFX", 4 }, { "value__", 0 } }) do
-            out[i] = { get_name = function() return pair[1] end, is_static = function() return pair[1] ~= "value__" end,
-                get_data = function() return pair[2] end }
+    local function enum_t(name, pairs_of)
+        local t = real_find(name)
+        function t:get_fields()
+            local out = {}
+            for i, pair in ipairs(pairs_of) do
+                out[i] = { get_name = function() return pair[1] end, is_static = function() return pair[1] ~= "value__" end,
+                    get_data = function() return pair[2] end }
+            end
+            return out
         end
-        return out
+        return t
     end
-    sdk.find_type_definition = function(name) return name == "via.motion.SequenceCategory" and category_t or real_find(name) end
+    local enums = {
+        ["via.motion.SequenceCategory"] = enum_t("via.motion.SequenceCategory", { { "Game", 1 }, { "VFX", 4 }, { "value__", 0 } }),
+        ["via.timeline.PropertyType"] = enum_t("via.timeline.PropertyType", { { "Bool", 1 }, { "F32", 5 }, { "U32", 9 } }),
+    }
+    sdk.find_type_definition = function(name) return enums[name] or real_find(name) end
     local logs_before = #logs
     local function logged(text)
         for i = logs_before + 1, #logs do
@@ -3076,6 +3213,7 @@ do
     end
     local function file() return saved_tables["PracticeArena/tracks_probe.json"] end
     local function trail() return saved_tables["PracticeArena/tracks_trail.json"] end
+    local function all_motions() return saved_tables["PracticeArena/tracks_table_EM0099_00_0.json"] end
     saved_tables["PracticeArena/tracks_probe.json"], saved_tables["PracticeArena/tracks_trail.json"] = nil, nil
     tracks.enabled = false
     tracks.update(1)
@@ -3084,9 +3222,11 @@ do
     tracks.update(2)
     assert(file() and #file().snapshots == 1 and file().snapshots[1].kind == "first", "a first look")
     local first = file().snapshots[1]
-    assert(first.active["$count"] == 2 and first.active["$items"][1]["$type"] == "app.EmCtrl.cAttackCollision"
+    assert(first.active["$count"] == 2 and first.active["$items"][1]["$type"] == ATTACK_CTRL
         and first.active["$items"][1]._Start == 40 and first.active["$items"][1]._Track._SetID == 12
         and first.active["$items"][1]._Track._End == 55, "what is read first: the controllers that are active, with their track")
+    assert(first.active["$items"][1]._TrackInfos["$items"][1]._StartFrames["$items"][1] == 40
+        and first.active["$items"][1]._Tracks["$count"] == 1, "with the arrays they hold")
     assert(first.manager._Character["$skip"] == true and first.manager._ActiveControllers["$again"] == first.active["$id"]
         and first.manager._KeyFrameOffsets["$items"][2] == 1.5 and first.holders["$count"] == 2
         and first.holders["$items"][1].value._Name == "seven",
@@ -3099,18 +3239,31 @@ do
         and first.info.tracks.VFX.count == 1 and #first.info.tracks.VFX.hashes == 1
         and first.info.tracks.VFX.hashes[1] == 4031 and first.info.tracks.Sound == nil,
         "what the game's own MotionInfo says: the name, the length, the name hashes of the tracks by category")
-    assert(trail() and #trail().rows == 1 and trail().names[1] == "app.EmCtrl.cAttackCollision"
+    assert(trail() and #trail().rows == 1 and trail().names[1] == ATTACK_CTRL
         and trail().names[2] == "app.EmCtrl.cPosAdjust" and trail().rows[1].k[1] == 1 and trail().rows[1].k[2] == 2
-        and trail().rows[1].f == 12.5 and trail().rows[1].a == "2/7" and trail().rows[1].m == 31 and #trail().rows[1].l == 0,
-        "the trail: which controllers are active, at which frame of which animation")
-    assert(#file().controllers == 2 and file().controllers[1].name == "app.EmCtrl.cAttackCollision"
+        and trail().rows[1].f == 12.5 and trail().rows[1].a == "2/7" and trail().rows[1].m == 31 and #trail().rows[1].l == 0
+        and type(trail().rows[1].c) == "number",
+        "the trail: which controllers are active, at which frame of which animation, and when")
+    assert(#file().controllers == 2 and file().controllers[1].name == ATTACK_CTRL
         and file().controllers[1].data._Track._Start == 40 and file().controllers[1].state.motion == 31
         and file().controllers[2].data._Start == 3, "every kind of controller is read by itself once")
     assert(#file().motions == 1 and file().motions[1].cached.MotionName == "atk_tail" and file().motions[1].made == nil
         and made_n == 0, "the animation is described once; nothing is asked of the game this early")
+    -- the ranges of the tracks that can hurt: there as soon as the animation is, fields only
+    local range = file().ranges[1]
+    assert(#file().ranges == 1 and range.bank == 1 and range.motion == 31 and range.name == 1 and range.count == 1
+        and range.frame == 12.5 and range.end_frame == 80 and range.action == "2/7",
+        "the ranges of the attack controller are written down for the animation")
+    local info_1 = range.infos["$items"][1]
+    assert(range.infos["$count"] == 1 and info_1._TrackNo == 0 and info_1._RangeCount == 1
+        and info_1._StartFrames["$items"][1] == 40 and info_1._EndFrames["$items"][1] == 55
+        and info_1._RangeWidths["$items"][1] == 15 and info_1._IsFilterFailed == false,
+        "per track: its number, and the first and the last frame of each range")
+    assert(#file().lives == 0 and #file().keys == 0 and sets_made == 0 and #asked == 0,
+        "no hitbox is live yet; and nothing is asked of the game")
     tracks.update(3)
-    assert(#file().snapshots == 1 and #trail().rows == 1 and #file().controllers == 2 and #file().motions == 1,
-        "nothing new: no new look, no new line")
+    assert(#file().snapshots == 1 and #trail().rows == 1 and #file().controllers == 2 and #file().motions == 1
+        and #file().ranges == 1, "nothing new: no new look, no new line")
     st.idx = 8
     tracks.update(4)
     assert(#file().snapshots == 2 and file().snapshots[2].kind == "move" and file().snapshots[2].state.action == "2/8",
@@ -3131,8 +3284,11 @@ do
     active.__v.items = { hit_ctrl, pos_ctrl }
     tracks.update(8)
     assert(#trail().rows == 5 and #trail().rows[5].k == 2 and #trail().rows[5].e == 0, "it is back: a line")
-    st.live, st.sets = 1, { 12 }
-    tracks.update(9); tracks.update(10); tracks.update(11); tracks.update(12)
+    -- a hitbox is live. By the time the probe looks, the game has counted its requests back to
+    -- zero: what it kept of the update before says so.
+    st.prev, st.prev_sets = 1, { 12 }
+    hit_ctrl.__v._Tracks.__v.items[1].__v._On, hit_ctrl.__v._Tracks.__v.items[1].__v._RequestSetID = true, 12
+    tracks.update(9); tracks.update(10); tracks.update(11)
     local shots = file().snapshots
     assert(#shots == 5 and shots[3].kind == "live" and shots[4].kind == "after" and shots[5].kind == "after",
         "a look while an attack is live, and on the two updates after the first such look: " .. #shots)
@@ -3140,49 +3296,127 @@ do
         and shots[3].state.frame == 12.5 and shots[3].state.end_frame == 80, "with the animation and the live sets")
     assert(#trail().rows == 6 and trail().rows[6].l[1] == 12 and trail().rows[6].u == 9 and #trail().rows[6].k == 2,
         "the trail says when a hitbox went live, also when nothing else changed")
+    local live = file().lives[1]
+    assert(#file().lives == 1 and live.motion == 31 and live.sets[1] == 12 and live.frame == 12.5 and live.update == 9
+        and live.tracks["$items"][1]._On == true and live.tracks["$items"][1]._RequestSetID == 12,
+        "the tracks of the attack controller, read once while that set is live: which set they switch on")
+    st.prev, st.prev_sets = 2, { 12, 13 }
+    tracks.update(12)
+    assert(#file().lives == 2 and file().lives[2].sets[2] == 13 and file().lives[2].update == 12 and #file().snapshots == 5
+        and #trail().rows == 7 and trail().rows[7].l[2] == 13,
+        "another set goes live in the same animation: read again, and a line of the trail")
     -- a new animation: a controller of an attack is read again (once per animation), another kind
     -- is not; and the animation is described
-    st.live, st.sets, st.motion = 0, {}, 32
+    st.prev, st.prev_sets = 0, {}
+    play(32)
     cached.motion = 32
     tracks.update(13)
-    assert(#file().controllers == 3 and file().controllers[3].name == "app.EmCtrl.cAttackCollision"
+    assert(#file().controllers == 3 and file().controllers[3].name == ATTACK_CTRL
         and file().controllers[3].state.motion == 32, "a controller of an attack: once per animation")
     assert(#file().motions == 2 and file().motions[2].cached.MotionName == "atk_bite" and file().motions[2].made == nil
         and #asked == 0, "five looks so far: still nothing is asked of the game")
+    local two = file().ranges[2].infos["$items"][1]
+    assert(#file().ranges == 2 and file().ranges[2].motion == 32 and two._RangeCount == 2
+        and two._StartFrames["$items"][2] == 30 and two._EndFrames["$items"][2] == 50,
+        "the ranges of the next animation: two of them")
     st.idx = 9
     tracks.update(14)
     assert(#file().snapshots == 6 and file().snapshots[6].kind == "move", "a sixth look")
-    st.motion = 33
+    play(33)
     local saves_before = saves_of("PracticeArena/tracks_probe.json")
     tracks.update(15)
     assert(saves_at_create == saves_before + 1,
         "everything found so far is saved before the game is asked: " .. tostring(saves_at_create) .. " / " .. saves_before)
     local third_motion = file().motions[3]
-    assert(made_n == 1 and #asked == 1 and asked[1] == 33 and third_motion.made and third_motion.made.found == true
-        and third_motion.made.MotionName == "atk_roar" and third_motion.made.tracks.Game.hashes[1] == 1033,
+    assert(made_n == 1 and asked[1] == "1:33" and third_motion.made and third_motion.made.found == true
+        and third_motion.made.MotionName == "atk_roar" and third_motion.made.tracks.Game.hashes[1] == tracks.hash_name(ATTACK_T)
+        and third_motion.made.tracks.Game.hashes[2] == 1034,
         "after six looks the game is asked to fill a MotionInfo of our own for the animation that begins")
     assert(third_motion.cached.MotionName == "atk_bite", "next to what its own MotionInfo says (here: still the animation before)")
     assert(logged("asking the game to fill a MotionInfo of my own") and logged("it answered true"),
         "the log says so before it is tried, and how it went")
-    st.motion = 31
+    assert(not logged("listing every animation"), "the list of all animations does not begin with the first key table")
+    -- with three animations' ranges written down and a MotionInfo of our own, the key tables
+    assert(sets_made == 2 and saves_at_sets == saves_at_create + 1 and logged("asking the game for the key tables of a track")
+        and logged("motion tracks probe: it answered"),
+        "the tables to fill are made once, after another save and a line in the log: " .. sets_made)
+    local k = file().keys[1]
+    assert(#file().keys == 1 and k.motion == 33 and k.bank == 1 and k.cat == 0 and k.name == 1 and k.node.motion == 33
+        and k.node.bank == 1 and k.node.name == "atk_roar" and k.node.tracks == 6 and k.node_from == nil,
+        "the key tables of the attack track of the animation that plays, asked of the node the controller keeps")
+    assert(#k.tracks == 1 and k.tracks[1].no == 0 and k.tracks[1].box.valid == true and k.tracks[1].box.count == 1
+        and k.tracks[1].box.boxes[1].f == 5 and k.tracks[1].box.boxes[1].w == 4 and #box_asked == 1 and box_asked[1] == 0,
+        "the ranges of the track, by its number: first frame and width")
+    assert(k.by_name._RequestSetID.valid == true and k.by_name._RequestSetID.type == "U32" and k.by_name._RequestSetID.count == 1
+        and k.by_name._RequestSetID.keys[1].f == 5 and k.by_name._RequestSetID.keys[1].w == 4
+        and k.by_name._RequestSetID.keys[1].v == 7 and k.by_name._On.type == "Bool" and k.by_name._On.keys[1].v == true
+        and k.by_name.RequestSetID == false and k.by_name.On == false and k.by_name._HitIDGroup == false,
+        "the keys of its properties, by name: which request set from which frame; a name that is not there is not found")
+    assert(k.tracks[1].props == nil and #number_asked == 0, "a name was answered: no property is asked for by number")
+    -- the node plays something else than the layer says: nothing is asked of it
+    play(31)
+    st.node_motion = 99
     tracks.update(16)
-    st.motion = 32
+    local k2 = file().keys[2]
+    assert(#file().keys == 2 and k2.motion == 31 and k2.node.motion == 99 and #k2.tracks == 0 and #box_asked == 1
+        and k2.by_name._RequestSetID.keys[1].v == 12, "a node that plays another animation is not asked; the MotionInfo is")
+    st.node_motion = nil
+    -- no name is answered: the first two properties by number
+    play(32)
     tracks.update(17)
-    assert(#file().motions == 3 and made_n == 1 and #asked == 1, "an animation that was described is not described again")
+    local k3 = file().keys[3]
+    assert(#file().keys == 3 and k3.motion == 32 and k3.by_name._RequestSetID == false and k3.by_name._On == false
+        and k3.tracks[1].box.count == 2 and k3.tracks[1].box.boxes[2].f == 30 and k3.tracks[1].box.boxes[2].w == 20,
+        "an animation that answers to no name: its ranges all the same")
+    assert(#k3.tracks[1].props == 2 and k3.tracks[1].props[1].type == "U32" and k3.tracks[1].props[1].keys[2].f == 30
+        and k3.tracks[1].props[1].keys[2].v == 4 and k3.tracks[1].props[2] == false and #number_asked == 2
+        and number_asked[1] == "0:0" and number_asked[2] == "0:1",
+        "and its first two properties by number")
+    assert(#file().motions == 3 and made_n == 1 and sets_made == 2, "an animation that was described is not described again")
+    -- then every animation of the monster is listed: a few per update
+    assert(logged("listing every animation of EM0099_00_0") and all_motions() == nil,
+        "after three key tables the list of all animations begins")
+    assert(tracks.status_text():find(", 3 ranges, 3 key tables, listing animations (bank 1 of 11)", 1, true),
+        "the menu says so: " .. tracks.status_text())
+    local name_asked_before = name_asked
+    for u = 18, 990 do tracks.update(u) end
+    local listed = all_motions()
+    assert(listed and listed.done == true and listed.monster == "EM0099_00_0" and #listed.motions == 4
+        and logged("4 animations listed, 3 with a track of attack hitboxes"),
+        "all of them: " .. tostring(listed and #listed.motions))
+    local seen_asks = {}
+    for _, a in ipairs(asked) do seen_asks[a] = true end
+    assert(#asked >= 7700 and seen_asks["0:0"] and seen_asks["9:699"] and seen_asks["50:699"] and not seen_asks["50:700"],
+        "every number of every bank is asked for once: " .. #asked)
+    local m31, m32, m34 = listed.motions[1], listed.motions[2], listed.motions[4]
+    assert(m31.b == 1 and m31.m == 31 and m31.name == "atk_tail" and m31["end"] == 80.0 and m31.tracks == 3
+        and m31.game[1] == tracks.hash_name(ATTACK_T) and m31.game[2] == 1032,
+        "an animation: its name, its length, the tracks of its Game category")
+    assert(m31.keys[ATTACK_T]._RequestSetID.keys[1].f == 40 and m31.keys[ATTACK_T]._RequestSetID.keys[1].w == 15
+        and m31.keys[ATTACK_T]._RequestSetID.keys[1].v == 12 and m31.keys[ATTACK_T]._On.keys[1].v == true
+        and m31.keys[ATTACK_T].RequestSetID == nil and m31.keys[ATTACK_T]._HitIDGroup == nil,
+        "with the keys of its attack track - asked only by the names the game has answered to")
+    assert(m32.m == 32 and m32.keys[ATTACK_T]._RequestSetID == false and m34.m == 34 and m34.name == "idle"
+        and m34.keys == nil and m34.game[1] == 111, "an animation without that track has no keys")
+    assert(name_asked - name_asked_before == 6 and listed.good_props[ATTACK_T]._RequestSetID == true
+        and listed.good_props[ATTACK_T]._On == true, "two names for each of three animations")
     tracks.save()
-    assert(file().made == "ok" and file().stats.motions == 3 and file().stats.controllers == #file().controllers
-        and file().stats.rows == #trail().rows, "the files say how far the probe got")
+    assert(file().made == "ok" and file().key_state == "ok" and file().stats.motions == 3
+        and file().stats.controllers == #file().controllers and file().stats.rows == #trail().rows
+        and file().stats.ranges == 3 and file().stats.keys == 3 and file().stats.lives == 2,
+        "the files say how far the probe got")
     tracks.enabled = false
     local rows = #trail().rows
     st.idx = 10
-    tracks.update(18)
+    tracks.update(991)
     assert(#file().snapshots == 6 and #trail().rows == rows, "switched off again: no more looks, no more lines")
     check_json(file(), "tracks_probe.json")
     check_json(trail(), "tracks_trail.json")
+    check_json(listed, "tracks_table.json")
     assert(tracks.status_text() == "off" and tracks.stats.errors == 0, "no errors: " .. tostring(tracks.stats.first_error))
     tracks.enabled = true
-    assert(tracks.status_text():find("6 looks, 4 controllers, 3 animations, " .. rows .. " trail lines, own MotionInfo: ok", 1, true),
-        "the menu says how far it got: " .. tracks.status_text())
+    assert(tracks.status_text():find("6 looks, 4 controllers, 3 animations, " .. rows .. " trail lines, own MotionInfo: ok, "
+        .. "3 ranges, 3 key tables, all 4 animations listed", 1, true), "the menu says how far it got: " .. tracks.status_text())
     tracks.enabled = false
     enemy.characters, sdk.create_instance, sdk.find_type_definition = real_characters, real_create, real_find
 

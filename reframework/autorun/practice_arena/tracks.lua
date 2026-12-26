@@ -24,7 +24,35 @@
 --   * the first probe never got to the controllers: it read the manager's
 --     _Character first and spent everything it was allowed to read there.
 --
--- This round, still only looking:
+-- What the second round found (2026-12-26, later that day):
+--   * a controller is active from the first update of an animation that has
+--     its track - the one of the attack hitboxes
+--     (app.mcAttackCollisionController`1.cAttackCollision<...AttackCollision_Em>)
+--     in 43 of 43 animations - and it holds, from then on, _TrackInfos: per
+--     track a cTrackInfoRange with _RangeCount, _StartFrames, _EndFrames,
+--     _RangeWidths. So the game has worked out, when the animation starts,
+--     when its hitboxes go live. The numbers were not read: this module read
+--     arrays with get_elements() and took only a Lua table for an answer;
+--   * the names of tracks are hashed as murmur3 (32 bit, seed 0xFFFFFFFF) of
+--     the class name in UTF-16: 38 of the 39 hashes seen are names we know;
+--   * a MotionInfo of our own, filled by via.motion.Motion.getMotionInfo,
+--     says the same as the one the game keeps for the monster;
+--   * via.motion.MotionNodeCtrl hands out the ranges of a track
+--     (getSequenceBoxKeyTblByNo -> ClipBoxKeyDataSet: getFrame, getWidth) and
+--     the keys of its properties (getSequencePropertyKeyTblByNo ->
+--     ClipKeyDataSet: getFrame, getUIntValue ...); an attack animation has
+--     one AttackCollision_Em track (fields _On, _RequestSetID).
+--
+-- The third round reads the numbers and writes down what is needed to check
+-- them: per animation the ranges its controllers hold (probe.ranges); the
+-- tracks themselves at the moment a hitbox is live (probe.lives: which
+-- request set); the trail now with the hitboxes that were live; then - late,
+-- after a save and a line in the log - the key tables of those tracks, asked
+-- of the animation's node by number and of its MotionInfo by name
+-- (probe.keys); and, if the game answers by name, every animation of the
+-- monster asked the same way (tracks_table_<monster>.json).
+--
+-- The second round, still only looking:
 --   * the controllers themselves, a few times per fight (objects that are
 --     components, game objects or events are named, not read);
 --   * a trail: which controllers are active, update by update, next to the
@@ -44,8 +72,10 @@ local M = {}
 M.enabled = false         -- set by the main script every game update
 M.disabled = nil          -- a reason once it has given up
 M.stats = { snapshots = 0, nodes = 0, errors = 0, first_error = nil, motions = 0, controllers = 0, rows = 0 }
-M.probe = { version = 2, snapshots = {}, motions = {}, controllers = {} }   -- saved as tracks_probe.json
-M.trail = { version = 1, names = {}, rows = {} }                            -- saved as tracks_trail.json
+M.stats.ranges, M.stats.lives, M.stats.keys, M.stats.listed, M.stats.asked = 0, 0, 0, 0, 0
+M.probe = { version = 3, snapshots = {}, motions = {}, controllers = {}, ranges = {}, lives = {}, keys = {} } -- tracks_probe.json
+M.trail = { version = 2, names = {}, rows = {} }                            -- saved as tracks_trail.json
+M.table = { version = 1, monster = nil, motions = {} }                      -- saved as tracks_table_<monster>.json
 M.types = {}              -- type names met: worth a type dump
 M.roots = {}              -- base types named like a track / a sequence: worth a list of their subtypes
 
@@ -95,6 +125,17 @@ local MAX_MOTIONS = 80    -- animations described
 local MAX_TRACKS = 64     -- tracks of one category of one animation
 local MADE_AFTER = 6      -- looks before a MotionInfo of our own is tried ...
 local MADE_AFTER_UPDATES = 2400 -- ... or this many updates with a monster
+local MAX_RANGES = 300    -- animations whose ranges are written down (per kind of controller)
+local MAX_LIVES = 150     -- times the tracks are read while a hitbox is live
+local MAX_KEY_LOOKS = 40  -- animations whose key tables are asked for
+local MAX_KEYS = 24       -- keys read of one table
+local MAX_PROPS = 2       -- properties of one track asked for by number (only when no name is answered)
+local KEYS_AFTER = 3      -- ranges written down before a key table is asked for
+local LIST_AFTER = 3      -- key tables read before every animation is listed ...
+local LIST_AFTER_UPDATES = 4800 -- ... or this many updates with a monster
+local LIST_BANKS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50 } -- (the animation banks of a monster seen so far: 0 to 4, 50)
+local LIST_IDS = 700      -- animation numbers asked for per bank: 0 to 699
+local LIST_PER_UPDATE = 8
 local LIST_EVERY = 30     -- game updates between two looks for the monster
 local SAVE_EVERY = 120    -- game updates between two saves of tracks_probe.json
 local TRAIL_EVERY = 600   -- ... of tracks_trail.json
@@ -106,6 +147,22 @@ local SKIP_TYPES = {
 }
 local SKIP_PREFIXES = { "ace.cSafeEvent", "ace.cSafeFunc" }
 local HOT = { "Attack", "Collision", "Shell", "Damage" }
+-- The tracks that say when a monster can hurt: how their controller is recognised, the class of
+-- the track, and the fields of that class - the names of the track's properties.
+local HOT_TRACKS = {
+    { find = "cAttackCollision<", track = "app.motion_track.AttackCollision_Em",
+        props = { "_On", "_RequestSetID", "_HitIDGroup", "_IsHoldGroup" } },
+    { find = "cShellCreate", track = "app.motion_track.ShellCreate", props = { "_On", "_RequestSetID", "_HitIDGroup" } },
+    { find = "cPressCollisionOff<", track = "app.motion_track.PressCollisionOff_Em", props = { "_On", "_RequestSetID" } },
+    { find = "DamageCollision<", track = "app.motion_track.DamageCollision_Em", props = { "_On", "_RequestSetID" } },
+}
+local BOX_SIG = "getSequenceBoxKeyTblByNo(via.motion.SequenceCategory, System.UInt32, via.timeline.ClipBoxKeyDataSet)"
+local KEY_SIG = "getSequencePropertyKeyTblByNo(via.motion.SequenceCategory, System.UInt32, System.UInt32, "
+    .. "via.timeline.ClipKeyDataSet)"
+local INFO_SIG = "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)"
+-- How the value of a key is read, by the type of the property (via.timeline.PropertyType).
+local VALUE_GETTER = { Bool = "getBoolValue", Enum = "getEnumValue", F32 = "getFloatValue", U8 = "getUIntValue",
+    U16 = "getUIntValue", U32 = "getUIntValue", S8 = "getUIntValue", S16 = "getUIntValue", S32 = "getUIntValue" }
 local CATEGORIES = { "Game", "MotSync", "Physics", "Sound", "VFX", "Extra0", "Extra1", "Extra2", "Extra3", "Extra4" }
 local INFO_GETTERS = { "get_BankID", "get_MotionID", "get_BankType", "get_MotionName", "get_MotionEndFrame",
     "get_TrimStartFrame", "get_TracksCount", "get_ChildMotionCount", "get_TagHash", "get_JointMaskID",
@@ -125,8 +182,12 @@ local motion_seen = {}    -- "bank:motion" -> its record in probe.motions
 local motion_again = nil  -- { rec, due }: the game's own MotionInfo is read once more a little later
 local made, made_state = nil, nil   -- a MotionInfo of our own; "ok" / a reason why not
 local categories = nil
-local probe_dirty, trail_dirty = false, false
+local probe_dirty, trail_dirty, table_dirty = false, false, false
 local probe_saved, trail_saved = -math.huge, -math.huge
+local range_seen, live_seen, key_seen = {}, {}, {}
+local key_sets, key_state = nil, nil   -- { key = a ClipKeyDataSet, box = a ClipBoxKeyDataSet }; "ok" / a reason why not
+local good_props = {}     -- track class -> { property name -> true }: the names the game answered to
+local listing = nil       -- { bank, id, done }: where the list of every animation has got to
 
 local function note_error(where, err)
     M.stats.errors = M.stats.errors + 1
@@ -218,12 +279,23 @@ local function field(obj, name)
     return ok and v or nil
 end
 
+-- The first elements of an array, and its length. By length and element: get_elements() does
+-- not answer with a Lua table in the game. An empty place is written as "<null>".
 local function array_items(v)
-    local ok, all = pcall(function() return v:get_elements() end)
-    if not ok or type(all) ~= "table" then return {}, nil end
+    local n = nil
+    for _, how in ipairs({ function() return v:call("get_Length") end, function() return v:get_size() end }) do
+        local ok, len = pcall(how)
+        n = ok and number_of(len) or nil
+        if n then break end
+    end
     local out = {}
-    for i = 1, math.min(#all, MAX_ITEMS) do out[i] = all[i] end
-    return out, #all
+    if not n then return out, nil end
+    for i = 0, math.min(n, MAX_ITEMS) - 1 do
+        local ok, item = pcall(function() return v:get_element(i) end)
+        if not ok then break end
+        out[#out + 1] = item == nil and "<null>" or item
+    end
+    return out, n
 end
 
 -- The elements of a list, an array, a dictionary or a set: the first of them, and how many
@@ -275,6 +347,10 @@ local function walk(v, depth, st)
     local okt, td = pcall(function() return v:get_type_definition() end)
     if not okt or not td then return "<" .. t .. ">" end
     local name = full_name(td) or "?"
+    if name:find("^System%.") then -- a number or a flag in its box
+        local okp, pv = pcall(function() return v:get_field("m_value") end)
+        if okp and (type(pv) == "number" or type(pv) == "boolean") then return pv end
+    end
     local out = { ["$type"] = name }
     if skip_of(td, name) then
         out["$skip"] = true
@@ -487,13 +563,13 @@ local function trail_step(state, manager)
     if #M.trail.rows >= MAX_ROWS then return objs end
     local ended = controllers(manager, "_EndControllers")
     local pre = controllers(manager, "_PreSetupControllers")
-    local live = (state.live_now or 0) > 0 and state.live_sets or {}
+    local live = ((state.live_now or 0) > 0 or (state.live_prev or 0) > 0) and state.live_sets or {}
     local sig = table.concat({ tostring(state.action), tostring(state.bank), tostring(state.motion),
         table.concat(live, ","), table.concat(act, ","), table.concat(ended, ","), table.concat(pre, ",") }, "|")
     if sig ~= last_sig then
         last_sig = sig
-        M.trail.rows[#M.trail.rows + 1] = { u = now, a = state.action, b = state.bank, m = state.motion,
-            f = state.frame, l = live, k = act, e = ended, p = pre }
+        M.trail.rows[#M.trail.rows + 1] = { u = now, c = util.clock(), a = state.action, b = state.bank,
+            m = state.motion, f = state.frame, l = live, k = act, e = ended, p = pre }
         M.stats.rows = #M.trail.rows
         trail_dirty = true
     end
@@ -517,6 +593,257 @@ local function look_controllers(objs, state)
                 data = ok and data or ("<error: " .. tostring(data) .. ">") }
             M.stats.controllers = #M.probe.controllers
             M.stats.nodes = M.stats.nodes + st.nodes
+            probe_dirty = true
+        end
+    end
+end
+
+local save -- (defined further down)
+
+local function hot_track(name)
+    for _, hot in ipairs(HOT_TRACKS) do
+        if name:find(hot.find, 1, true) then return hot end
+    end
+    return nil
+end
+
+-- What the controllers of the tracks that can hurt hold, written down once per animation: the
+-- ranges of their tracks (first and last frame). And, the first time a set of hitboxes is live in
+-- an animation, the tracks of the attack controller themselves: which request set they switch on.
+-- Fields only: nothing is asked of the game.
+local function ranges_step(objs, state)
+    local live = (state.live_now or 0) > 0 or (state.live_prev or 0) > 0
+    for _, c in ipairs(objs) do
+        local hot = hot_track(c.name)
+        if hot then
+            local key = c.name .. ":" .. tostring(state.bank) .. ":" .. tostring(state.motion)
+            if not range_seen[key] and #M.probe.ranges < MAX_RANGES then
+                range_seen[key] = true
+                local st = { nodes = 0, seen = {}, max = 80 }
+                local ok, infos = pcall(walk, field(c.obj, "_TrackInfos"), 3, st)
+                M.probe.ranges[#M.probe.ranges + 1] = { name = name_id(c.name), bank = state.bank, motion = state.motion,
+                    action = state.action, frame = state.frame, end_frame = state.end_frame, update = now,
+                    count = number_of(field(c.obj, "_TrackCount")),
+                    infos = ok and infos or ("<error: " .. tostring(infos) .. ">") }
+                M.stats.ranges = #M.probe.ranges
+                probe_dirty = true
+            end
+            local live_key = key .. ":" .. table.concat(state.live_sets or {}, ",")
+            if live and hot == HOT_TRACKS[1] and not live_seen[live_key] and #M.probe.lives < MAX_LIVES then
+                live_seen[live_key] = true
+                local st = { nodes = 0, seen = {}, max = 60 }
+                local ok, tracks = pcall(walk, field(c.obj, "_Tracks"), 2, st)
+                M.probe.lives[#M.probe.lives + 1] = { bank = state.bank, motion = state.motion, frame = state.frame,
+                    update = now, sets = state.live_sets, now = state.live_now,
+                    tracks = ok and tracks or ("<error: " .. tostring(tracks) .. ">") }
+                M.stats.lives = #M.probe.lives
+                probe_dirty = true
+            end
+        end
+    end
+end
+
+-- How the engine hashes the name of a track or of a property: murmur3 (32 bit, seed 0xFFFFFFFF)
+-- of the name in UTF-16 (plain letters: every byte followed by a zero).
+local function hash_name(name)
+    local function mix(k)
+        k = (k * 0xcc9e2d51) & 0xFFFFFFFF
+        k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
+        return (k * 0x1b873593) & 0xFFFFFFFF
+    end
+    local h, n = 0xFFFFFFFF, #name * 2
+    for i = 1, #name - 1, 2 do -- two letters are four bytes
+        h = h ~ mix(name:byte(i) | (name:byte(i + 1) << 16))
+        h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
+        h = (h * 5 + 0xe6546b64) & 0xFFFFFFFF
+    end
+    if #name % 2 == 1 then h = h ~ mix(name:byte(#name)) end
+    h = h ~ n
+    h = h ~ (h >> 16)
+    h = (h * 0x85ebca6b) & 0xFFFFFFFF
+    h = h ~ (h >> 13)
+    h = (h * 0xc2b2ae35) & 0xFFFFFFFF
+    return h ~ (h >> 16)
+end
+M.hash_name = hash_name
+
+-- An object of a game type, to be filled by the game: a value type is made as a value.
+local function new_object(name)
+    local ok, td = pcall(sdk.find_type_definition, name)
+    if not ok or not td then return nil, "no type " .. name end
+    local okv, by_value = pcall(td.is_value_type, td)
+    if okv and by_value then
+        local value_type = rawget(_G, "ValueType")
+        if not value_type then return nil, name .. " is a value, and there is no ValueType" end
+        local okn, v = pcall(value_type.new, td)
+        if okn and v ~= nil then return v end
+        return nil, "no value of " .. name .. ": " .. tostring(v)
+    end
+    local okc, inst = pcall(sdk.create_instance, name)
+    if not okc or inst == nil then return nil, "no instance of " .. name .. ": " .. tostring(inst) end
+    pcall(function() inst = inst:add_ref() end)
+    return inst
+end
+
+local function ask(obj, method, ...)
+    local args = { ... }
+    local ok, v = pcall(function() return obj:call(method, table.unpack(args)) end)
+    if not ok then return "<error>" end
+    return plain(v)
+end
+
+-- The ranges of a track, as the game filled them in: first frame and width.
+local function read_boxes(set)
+    local out = { valid = ask(set, "get_Valid"), count = ask(set, "get_BoxKeyCount"), boxes = {} }
+    if out.valid ~= true or type(out.count) ~= "number" then return out end
+    for i = 0, math.min(out.count, MAX_KEYS) - 1 do
+        out.boxes[#out.boxes + 1] = { f = ask(set, "getFrame", i), w = ask(set, "getWidth", i) }
+    end
+    return out
+end
+
+-- The keys of one property of a track, as the game filled them in: frame, width and - for the
+-- types of property we know how to read - the value.
+local function read_keys(set)
+    local out = { valid = ask(set, "get_IsValid") }
+    if out.valid ~= true then return out end
+    local ptype = ask(set, "get_PropertyType")
+    local ok, _, by_value = pcall(util.enum, "via.timeline.PropertyType")
+    out.type = ok and by_value and by_value[ptype] or ptype
+    out.count = ask(set, "get_KeyCount")
+    out.keys = {}
+    if type(out.count) ~= "number" then return out end
+    local getter = VALUE_GETTER[out.type]
+    for i = 0, math.min(out.count, MAX_KEYS) - 1 do
+        out.keys[#out.keys + 1] = { f = ask(set, "getFrame", i), w = ask(set, "getWidth", i),
+            v = getter and ask(set, getter, i) or nil }
+    end
+    return out
+end
+
+-- The keys of the properties of a track of an animation, asked of its MotionInfo by name: the
+-- names are the fields of the track's class, with and without the underscore.
+local function keys_by_name(info, hot, only_good)
+    local out, track_hash = {}, hash_name(hot.track)
+    for _, prop in ipairs(hot.props) do
+        for _, variant in ipairs({ prop, (prop:gsub("^_", "")) }) do
+            if not only_good or (good_props[hot.track] or {})[variant] then
+                local ok, res = pcall(function()
+                    return info:call("getSequencePropertyKeyTblByNameHash", track_hash, hash_name(variant), key_sets.key)
+                end)
+                M.stats.asked = M.stats.asked + 1
+                if not ok then
+                    out[variant] = "<error: " .. tostring(res) .. ">"
+                elseif res == true then
+                    out[variant] = read_keys(key_sets.key)
+                    if out[variant].valid == true then
+                        good_props[hot.track] = good_props[hot.track] or {}
+                        good_props[hot.track][variant] = true
+                    end
+                else
+                    out[variant] = false
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- The key tables of the tracks that can hurt, once per animation: the ranges of the track, asked
+-- of the animation's node by the number of the track (as the game does); the keys of its
+-- properties, asked of its MotionInfo by name (a name that is not there is simply not found) -
+-- and only where no name is answered, the first two properties by number. The first time,
+-- everything found so far is saved and the log says what is about to happen.
+local function keys_step(objs, state, char, layer)
+    if key_state and key_state ~= "ok" then return end
+    if #M.probe.ranges < KEYS_AFTER or #M.probe.keys >= MAX_KEY_LOOKS or made_state ~= "ok" then return end
+    for _, c in ipairs(objs) do
+        local hot = hot_track(c.name)
+        local key = c.name .. ":" .. tostring(state.bank) .. ":" .. tostring(state.motion)
+        if hot and not key_seen[key] and #M.probe.keys < MAX_KEY_LOOKS then
+            key_seen[key] = true
+            if not key_state then
+                save(true)
+                util.log("motion tracks probe: asking the game for the key tables of a track "
+                    .. "(via.motion.MotionNodeCtrl.getSequenceBoxKeyTblByNo and the like)")
+                util.flush_log(true)
+                local key_set, why_key = new_object("via.timeline.ClipKeyDataSet")
+                local box_set, why_box = new_object("via.timeline.ClipBoxKeyDataSet")
+                if not key_set or not box_set then
+                    key_state = why_key or why_box
+                    util.log("motion tracks probe: " .. tostring(key_state))
+                    return
+                end
+                key_sets = { key = key_set, box = box_set }
+            end
+            local rec = { name = name_id(c.name), bank = state.bank, motion = state.motion, frame = state.frame,
+                update = now, cat = number_of(field(c.obj, "<SequenceCategory>k__BackingField")) or 0, tracks = {} }
+            -- the node the controller itself keeps, or the heaviest of the layer
+            local node = field(c.obj, "_CurrentNode")
+            if node == nil then
+                local okn, heaviest = pcall(function() return layer:get_HighestWeightMotionNode() end)
+                node = okn and heaviest or nil
+                rec.node_from = "layer"
+            end
+            if node ~= nil then
+                rec.node = { bank = ask(node, "get_MotionBankID"), motion = ask(node, "get_MotionID"),
+                    name = ask(node, "get_MotionName"), frame = ask(node, "get_Frame"),
+                    tracks = ask(node, "getSequenceTracksCount", rec.cat) }
+            end
+            -- by name: of our own MotionInfo, filled for this animation (the way the list below asks)
+            local named = false
+            local okm, filled = pcall(function()
+                return char:get_MotionComponent():call(INFO_SIG, state.bank, state.motion, made)
+            end)
+            if okm and filled == true then
+                rec.by_name = keys_by_name(made, hot, false)
+                for _, got in pairs(rec.by_name) do
+                    if type(got) == "table" and got.valid == true then named = true end
+                end
+            end
+            -- by number only when that node plays the animation we think it does
+            if node ~= nil and rec.node.bank == state.bank and rec.node.motion == state.motion then
+                local infos = field(c.obj, "_TrackInfos")
+                local okc, count = pcall(function() return infos:call("get_Count") end)
+                count = okc and number_of(count) or 0
+                for i = 0, math.min(count, 6) - 1 do
+                    local okt, no = pcall(function() return number_of(field(infos:call("get_Item", i), "_TrackNo")) end)
+                    if okt and no then
+                        local t = { no = no }
+                        local okb, found = pcall(function() return node:call(BOX_SIG, rec.cat, no, key_sets.box) end)
+                        if not okb then
+                            t.box = "<error: " .. tostring(found) .. ">"
+                        elseif found == true then
+                            t.box = read_boxes(key_sets.box)
+                        else
+                            t.box = false
+                        end
+                        if not named then
+                            t.props = {}
+                            for prop = 0, MAX_PROPS - 1 do
+                                local okp, got = pcall(function()
+                                    return node:call(KEY_SIG, rec.cat, no, prop, key_sets.key)
+                                end)
+                                if not okp then
+                                    t.props[prop + 1] = "<error>"
+                                elseif got == true then
+                                    t.props[prop + 1] = read_keys(key_sets.key)
+                                else
+                                    t.props[prop + 1] = false
+                                end
+                            end
+                        end
+                        rec.tracks[#rec.tracks + 1] = t
+                    end
+                end
+            end
+            if not key_state then
+                key_state = "ok"
+                util.log("motion tracks probe: it answered")
+                util.flush_log(true)
+            end
+            M.probe.keys[#M.probe.keys + 1] = rec
+            M.stats.keys = #M.probe.keys
             probe_dirty = true
         end
     end
@@ -558,15 +885,21 @@ local function read_info(info)
     return out
 end
 
-local function save(force)
+save = function(force)
     if probe_dirty and (force or now - probe_saved >= SAVE_EVERY) then
         probe_dirty, probe_saved = false, now
         M.probe.stats, M.probe.types, M.probe.roots, M.probe.made = M.stats, M.types, M.roots, made_state
+        M.probe.key_state, M.probe.good_props = key_state, good_props
         util.save_json("tracks_probe.json", M.probe, true)
     end
     if trail_dirty and (force or now - trail_saved >= TRAIL_EVERY) then
         trail_dirty, trail_saved = false, now
         util.save_json("tracks_trail.json", M.trail, true)
+    end
+    if table_dirty and (force or (listing and listing.done)) and M.table.monster then
+        table_dirty = false
+        M.table.good_props, M.table.done = good_props, listing and listing.done or false
+        util.save_json("tracks_table_" .. tostring(M.table.monster) .. ".json", M.table, true)
     end
 end
 M.save = function() save(true) end
@@ -589,8 +922,7 @@ local function made_info(char, bank, motion_id)
         made = inst
     end
     local ok, res = pcall(function()
-        return char:get_MotionComponent():call("getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)",
-            bank, motion_id, made)
+        return char:get_MotionComponent():call(INFO_SIG, bank, motion_id, made)
     end)
     if not made_state then
         made_state = ok and "ok" or ("the call failed: " .. tostring(res))
@@ -625,6 +957,68 @@ local function motion_step(char, state)
         rec.made = made_info(char, state.bank, state.motion)
     end
     probe_dirty = true
+end
+
+-- Every animation of the monster, a few per update: the game is asked for the MotionInfo of
+-- every number in every bank; what exists is written down with its name, its length and the
+-- tracks of its "Game" category - and, for the tracks that can hurt, the key tables by name.
+local function list_step(char)
+    if made_state ~= "ok" or key_state ~= "ok" then return end
+    if not listing then
+        if #M.probe.keys < LIST_AFTER and now - (target.since or now) < LIST_AFTER_UPDATES then return end
+        listing = { bank = 1, id = 0, done = false }
+        M.table.monster = target.enum
+        save(true)
+        util.log("motion tracks probe: listing every animation of " .. tostring(target.enum))
+        util.flush_log(true)
+    end
+    if listing.done or M.table.monster ~= target.enum then return end
+    local motion = char:get_MotionComponent()
+    local game = nil
+    for _, cat in ipairs(load_categories()) do
+        if cat.name == "Game" then game = cat.value end
+    end
+    for _ = 1, LIST_PER_UPDATE do
+        local bank = LIST_BANKS[listing.bank]
+        if bank == nil then
+            listing.done = true
+            table_dirty = true
+            util.log(string.format("motion tracks probe: %d animations listed, %d with a track of attack hitboxes",
+                #M.table.motions, M.stats.listed))
+            return
+        end
+        local id = listing.id
+        listing.id = id + 1
+        if listing.id >= LIST_IDS then listing.bank, listing.id = listing.bank + 1, 0 end
+        local ok, found = pcall(function() return motion:call(INFO_SIG, bank, id, made) end)
+        if not ok then -- the game does not want to be asked this: the list ends here
+            listing.done, listing.failed = true, "getMotionInfo(" .. bank .. ", " .. id .. "): " .. tostring(found)
+            M.table.failed, table_dirty = listing.failed, true
+            util.log("motion tracks probe: the list of animations ends early - " .. listing.failed)
+            return
+        end
+        if found == true then
+            local rec = { b = bank, m = id, name = ask(made, "get_MotionName"), ["end"] = ask(made, "get_MotionEndFrame"),
+                tracks = ask(made, "get_TracksCount"), game = {} }
+            local n = game and ask(made, "getTracksCount", game) or 0
+            for i = 0, math.min(type(n) == "number" and n or 0, MAX_TRACKS) - 1 do
+                rec.game[#rec.game + 1] = ask(made, "getTracksNameHash", game, i)
+            end
+            for _, hot in ipairs(HOT_TRACKS) do
+                local hash = hash_name(hot.track)
+                for _, h in ipairs(rec.game) do
+                    if h == hash then
+                        rec.keys = rec.keys or {}
+                        rec.keys[hot.track] = keys_by_name(made, hot, next(good_props[hot.track] or {}) ~= nil)
+                        if hot == HOT_TRACKS[1] then M.stats.listed = M.stats.listed + 1 end
+                        break
+                    end
+                end
+            end
+            M.table.motions[#M.table.motions + 1] = rec
+            table_dirty = true
+        end
+    end
 end
 
 local function take(kind, state, layer)
@@ -668,9 +1062,16 @@ end
 function M.status_text()
     if M.disabled then return "gave up: " .. M.disabled end
     if not M.enabled then return "off" end
-    return string.format("%d looks, %d controllers, %d animations, %d trail lines%s%s", M.stats.snapshots,
-        M.stats.controllers, M.stats.motions, M.stats.rows,
+    local table_text = ""
+    if listing then
+        table_text = listing.done and string.format(", all %d animations listed", #M.table.motions)
+            or string.format(", listing animations (bank %d of %d)", listing.bank, #LIST_BANKS)
+    end
+    return string.format("%d looks, %d controllers, %d animations, %d trail lines%s, %d ranges, %d key tables%s%s%s",
+        M.stats.snapshots, M.stats.controllers, M.stats.motions, M.stats.rows,
         made_state and (", own MotionInfo: " .. (made_state == "ok" and "ok" or "no")) or "",
+        M.stats.ranges, M.stats.keys,
+        key_state and key_state ~= "ok" and ", key tables: no" or "", table_text,
         M.stats.errors > 0 and (", " .. M.stats.errors .. " errors") or "")
 end
 
@@ -732,11 +1133,13 @@ function M.update(frame)
         local ok, err = pcall(function()
             local state, layer = state_of(target.char)
             if not state.action then return end
-            if target.manager ~= nil then
-                look_controllers(trail_step(state, target.manager), state)
-            end
+            local objs = target.manager ~= nil and trail_step(state, target.manager) or {}
+            look_controllers(objs, state)
+            ranges_step(objs, state)
             motion_step(target.char, state)
             snapshot_step(state, layer)
+            keys_step(objs, state, target.char, layer)
+            list_step(target.char)
         end)
         if not ok then note_error("update", err) end
     end
