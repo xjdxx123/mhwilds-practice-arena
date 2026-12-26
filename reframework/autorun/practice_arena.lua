@@ -7,6 +7,7 @@
 local TITLE = "Practice Arena (dev)"
 
 local util, player, enemy, scan, scene, typedump, collide, flatten, visual, spawn, revive, moves, bounds, area, trace, shells
+local tracks
 local load_error
 
 do
@@ -27,6 +28,7 @@ do
         area = require("practice_arena.area")
         trace = require("practice_arena.trace")
         shells = require("practice_arena.shells")
+        tracks = require("practice_arena.tracks")
     end)
     if not ok then
         load_error = tostring(err)
@@ -90,6 +92,8 @@ local function load_config()
     cfg.record = flag(saved.record, false)
     -- look for projectiles and beams and read their hitboxes (shells.lua; nothing uses them yet)
     cfg.move_shells = flag(saved.move_shells, true)
+    -- research: read what the game keeps about a monster's animations (tracks.lua; nothing uses it yet)
+    cfg.track_probe = flag(saved.track_probe, false)
     cfg.show_bounds = flag(saved.show_bounds, true)
     cfg.enter_key = saved.enter_key or VK_F8
     cfg.auto_spawn = flag(saved.auto_spawn, false)
@@ -521,6 +525,8 @@ local round7_checked = false
 local research_dumped = 0
 local round8_checked = false
 local shell_types_dumped = 0
+local track_guesses_checked = false
+local track_types_dumped, track_roots_dumped = 0, 0
 
 local function game_update()
     frame = frame + 1
@@ -558,6 +564,8 @@ local function game_update()
     moves.set_preset(cfg.move_preset, (cfg.move_leads[cfg.move_preset] or 100) / 1000)
     shells.enabled = cfg.move_shells == true and cfg.move_reader == true
     shells.update(frame, moves.tracking() > 0)
+    tracks.enabled = cfg.track_probe == true
+    tracks.update(frame)
     trace.update(cfg.record == true)
     moves.update(frame)
     run_jobs()
@@ -651,6 +659,31 @@ local function game_update()
         for i = shell_types_dumped + 1, #shells.types do list[#list + 1] = shells.types[i] end
         shell_types_dumped = #shells.types
         add_job("type dump (shells)", typedump.make_list_job(list, "shells"))
+    end
+    -- research on motion tracks: the type names that were guessed (once), then what the probe meets
+    if cfg.track_probe and not track_guesses_checked and frame > 600 and snap.pos and #jobs == 0 then
+        track_guesses_checked = true
+        if util.load_json("types/_tracks0_done.json") == nil then
+            add_job("type dump (tracks, guesses)", typedump.make_list_job(tracks.GUESSES, "tracks0"))
+            add_job("type dump marker", function()
+                util.save_json("types/_tracks0_done.json", { done = true }, true)
+                return nil
+            end)
+        end
+    end
+    if frame % 600 == 150 and #jobs == 0
+        and (#tracks.types > track_types_dumped or #tracks.roots > track_roots_dumped) then
+        local list, roots = {}, {}
+        for i = track_types_dumped + 1, #tracks.types do list[#list + 1] = tracks.types[i] end
+        for i = track_roots_dumped + 1, #tracks.roots do roots[#roots + 1] = tracks.roots[i] end
+        track_types_dumped, track_roots_dumped = #tracks.types, #tracks.roots
+        add_job("type dump (tracks)", typedump.make_list_job(list, "tracks"))
+        add_job("subtype lists (tracks)", function()
+            for _, root in ipairs(roots) do
+                if sdk.find_type_definition(root) then typedump.dump_subtypes(root) end
+            end
+            return nil
+        end)
     end
     -- the classes of my own guard / slide / dodge moves, as they turn up
     if frame % 600 == 300 and #jobs == 0 and #moves.research_types > research_dumped then
@@ -948,6 +981,10 @@ local function draw_moves()
         cfg.move_shells == true)
     set_cfg("move_shells", changed, v)
     imgui.text("Projectiles: " .. shells.status_text())
+    changed, v = imgui.checkbox("Research: read what the game keeps about a monster's animations (writes tracks_probe.json)",
+        cfg.track_probe == true)
+    set_cfg("track_probe", changed, v)
+    imgui.text("Motion tracks: " .. tracks.status_text())
     changed, v = imgui.checkbox("Record my fights (to try changes to the timing on them outside the game)",
         cfg.record == true)
     set_cfg("record", changed, v)

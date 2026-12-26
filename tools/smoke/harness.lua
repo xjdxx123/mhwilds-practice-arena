@@ -2819,6 +2819,151 @@ do
     logs[#logs + 1] = "harness: no fainting outside practice mode ok"
 end
 
+-- The probe of the motion tracks (research): it reads objects nobody has seen yet - their fields,
+-- the first elements of their lists, every object once, not too deep - and lists the types it meets.
+do
+    local tracks = require("practice_arena.tracks")
+    local enemy = require("practice_arena.enemy")
+    local next_addr = 50000
+    local function td(name, fields, parent)           -- a type
+        local t = { name = name, fields = fields or {}, parent = parent }
+        function t:get_full_name() return self.name end
+        function t:get_parent_type() return self.parent end
+        function t:get_fields()
+            local out = {}
+            for _, f in ipairs(self.fields) do
+                out[#out + 1] = { get_name = function() return f end, is_static = function() return f:sub(1, 2) == "s_" end }
+            end
+            return out
+        end
+        return t
+    end
+    local function obj(t, values)                     -- an object of that type
+        next_addr = next_addr + 16
+        local o = { __td = t, __v = values or {}, __a = next_addr }
+        function o:get_type_definition() return self.__td end
+        function o:get_address() return self.__a end
+        function o:get_field(n) return self.__v[n] end
+        function o:call(n, i)
+            if n == "get_Count" then return #self.__v.items end
+            if n == "get_Item" then return self.__v.items[i + 1] end
+            error("no such method: " .. n)
+        end
+        function o:get_elements() return self.__v.items end
+        function o:get_element(i) return self.__v.items[i + 1] end
+        return o
+    end
+    local object_t = td("System.Object")
+    local base_t = td("ace.cMotionTrackBase", { "_Start", "_End" }, object_t)
+    local attack_t = td("app.cMotionTrackAttack", { "_SetID", "s_Count" }, base_t)
+    local list_t = td("System.Collections.Generic.List`1<ace.cMotionTrackBase>", { "_items", "_size" }, object_t)
+    local ids_t = td("System.UInt32[]", {}, object_t)
+    local manager_t = td("app.mcMotionTrackManager", { "_Tracks", "_Self", "_Ids", "_Name", "_Flag" },
+        td("ace.mcBase", { "_Owner" }, object_t))
+    local all = {}
+    for i = 0, 13 do all[#all + 1] = obj(attack_t, { _Start = i * 10, _End = i * 10 + 5, _SetID = i, s_Count = 99 }) end
+    local manager = obj(manager_t, { _Tracks = obj(list_t, { items = all }), _Ids = obj(ids_t, { items = { 3, 4, 5 } }),
+        _Name = "em", _Flag = true })
+    manager.__v._Self = manager
+    local w = tracks.walk(manager, 5)
+    assert(w["$type"] == "app.mcMotionTrackManager" and w._Name == "em" and w._Flag == true and w._Owner == nil,
+        "an object is read with its type and its plain fields: " .. tostring(type(w) == "table" and w["$type"] or w)
+        .. " / " .. tostring(type(w) == "table" and w._Name) .. " / " .. tostring(type(w) == "table" and w._Flag)
+        .. " / " .. tostring(type(w) == "table" and w._Owner))
+    assert(w._Tracks["$count"] == 14 and #w._Tracks["$items"] == 10, "a list: how long it is, and its first ten")
+    local third = w._Tracks["$items"][3]
+    assert(third["$type"] == "app.cMotionTrackAttack" and third._Start == 20 and third._End == 25 and third._SetID == 2
+        and third.s_Count == nil, "an element with the fields of its base type, without static ones")
+    assert(w._Self["$again"] == true and w._Self._Name == nil, "an object met again is not read again")
+    assert(w._Ids["$count"] == 3 and w._Ids["$items"][2] == 4, "an array of numbers")
+    local shallow = tracks.walk(manager, 1)
+    assert(shallow._Tracks["$cut"] == true and shallow._Tracks["$items"] == nil and shallow._Name == "em",
+        "no deeper than asked for")
+    local met, roots = {}, {}
+    for _, n in ipairs(tracks.types) do met[n] = true end
+    for _, n in ipairs(tracks.roots) do roots[n] = true end
+    assert(met["app.mcMotionTrackManager"] and met["ace.mcBase"] and met["app.cMotionTrackAttack"]
+        and met["ace.cMotionTrackBase"] and not met["System.Object"] and not met["System.UInt32[]"],
+        "the types that were met, with their base types, are listed for a type dump")
+    assert(roots["ace.cMotionTrackBase"] and not roots["app.cMotionTrackAttack"] and not roots["ace.mcBase"],
+        "a base type named like a track is listed for its subtypes")
+
+    -- in a fight: a look when the monster is first seen, when a move begins, while an attack is live
+    local st = { cat = 2, idx = 7, live = 0, sets = {} }
+    local layer = obj(td("via.motion.TreeLayer", { "_Weight" }, object_t), { _Weight = 1.0 })
+    function layer:get_MotionBankID() return 1 end
+    function layer:get_MotionID() return 31 end
+    function layer:get_Frame() return 12.5 end
+    function layer:get_EndFrame() return 80 end
+    local id_t = td("ace.ACTION_ID", { "_Category", "_Index" }, object_t)
+    local char = {}
+    function char:get_BaseActionController()
+        return obj(td("ace.cActionController", {}, object_t), { _CurrentActionID = obj(id_t, { _Category = st.cat, _Index = st.idx }) })
+    end
+    function char:get_MotionComponent() return { getLayer = function(_, i) assert(i == 0); return layer end } end
+    function char:get_ColSwitcherComponent()
+        return obj(td("app.ColliderSwitcher", {}, object_t), { _AttackActivateRequest_Num = st.live,
+            _AttackActivateRequest_NumPrev = 0, _AttackActivateRequest_SetID = obj(ids_t, { items = st.sets }) })
+    end
+    function char:get_MotionTrackManager() return manager end
+    function char:get_MotionTrackExternalParamHolder() error("no such thing in this game") end
+    function char:get_field() return nil end
+    local real_characters = enemy.characters
+    enemy.characters = function() return { { char = char, id_name = "EM0099_00_0", dead = false } } end
+    local function file() return saved_tables["PracticeArena/tracks_probe.json"] end
+    tracks.enabled = false
+    tracks.update(1)
+    assert(file() == nil and tracks.status_text() == "off", "switched off, the probe does nothing")
+    tracks.enabled = true
+    tracks.update(2)
+    assert(file() and #file().snapshots == 1 and file().snapshots[1].kind == "first", "a first look")
+    tracks.update(3)
+    assert(#file().snapshots == 1, "nothing new: no new look")
+    st.idx = 8
+    tracks.update(4)
+    assert(#file().snapshots == 2 and file().snapshots[2].kind == "move" and file().snapshots[2].state.action == "2/8",
+        "a look when a move begins")
+    st.live, st.sets = 1, { 12 }
+    tracks.update(5); tracks.update(6); tracks.update(7); tracks.update(8)
+    local shots = file().snapshots
+    assert(#shots == 5 and shots[3].kind == "live" and shots[4].kind == "after" and shots[5].kind == "after",
+        "a look while an attack is live, and on the two updates after the first such look: " .. #shots)
+    assert(shots[3].state.live_sets[1] == 12 and shots[3].state.bank == 1 and shots[3].state.motion == 31
+        and shots[3].state.frame == 12.5 and shots[3].state.end_frame == 80, "with the animation and the live sets")
+    assert(shots[1].manager._Tracks["$count"] == 14 and shots[1].layer._Weight == 1.0
+        and type(shots[1].holder) == "string" and shots[1].holder:find("^<no get_MotionTrackExternalParamHolder"),
+        "what is read: the track manager, the layer - and what the game does not have is said")
+    st.idx = 9
+    tracks.enabled = false
+    tracks.update(9)
+    assert(#file().snapshots == 5, "switched off again: no more looks")
+    check_json(file(), "tracks_probe.json")
+    assert(tracks.status_text() == "off" and tracks.stats.errors == 0, "no errors: " .. tostring(tracks.stats.first_error))
+    enemy.characters = real_characters
+
+    -- the box in the menu: with nothing saved the probe is off; ticked, the script also asks for the
+    -- type dumps of the guessed names
+    run(cb.update)
+    assert(tracks.enabled == false and saved_tables["PracticeArena/types/_tracks0_done.json"] == nil,
+        "research is off unless asked for")
+    local real_checkbox, set = imgui.checkbox, true
+    imgui.checkbox = function(label, v)
+        if label:find("^Research: read what the game keeps") and set ~= nil then return true, set end
+        return real_checkbox(label, v)
+    end
+    run(cb.ui)
+    set = nil
+    for _ = 1, 1400 do run(cb.update) end
+    assert(tracks.enabled == true, "ticked in the menu, the probe is on")
+    assert(saved_tables["PracticeArena/types/_tracks0_done.json"], "the guessed type names must be looked up once")
+    set = false
+    run(cb.ui)
+    imgui.checkbox = real_checkbox
+    run(cb.update)
+    assert(tracks.enabled == false, "unticked: off")
+    logs[#logs + 1] = "harness: motion tracks probe ok"
+end
+
 -- The look for the edge of a map: every kind of ray, all around, from every origin; and the ground.
 do
     local scan = require("practice_arena.scan")
