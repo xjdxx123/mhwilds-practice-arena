@@ -660,13 +660,16 @@ local function game_update()
         shell_types_dumped = #shells.types
         add_job("type dump (shells)", typedump.make_list_job(list, "shells"))
     end
-    -- research on motion tracks: the type names that were guessed (once), then what the probe meets
+    -- research on motion tracks: the types the tracks are made of (once), then what the probe meets
     if cfg.track_probe and not track_guesses_checked and frame > 600 and snap.pos and #jobs == 0 then
         track_guesses_checked = true
-        if util.load_json("types/_tracks0_done.json") == nil then
-            add_job("type dump (tracks, guesses)", typedump.make_list_job(tracks.GUESSES, "tracks0"))
-            add_job("type dump marker", function()
-                util.save_json("types/_tracks0_done.json", { done = true }, true)
+        if util.load_json("types/_tracks1_done.json") == nil then
+            add_job("type dump (tracks, round 2)", typedump.make_list_job(tracks.type_list, "tracks1"))
+            add_job("subtype lists (tracks, round 2)", function()
+                for _, root in ipairs(tracks.SUBTYPE_ROOTS) do
+                    if sdk.find_type_definition(root) then typedump.dump_subtypes(root) end
+                end
+                util.save_json("types/_tracks1_done.json", { done = true }, true)
                 return nil
             end)
         end
@@ -981,7 +984,8 @@ local function draw_moves()
         cfg.move_shells == true)
     set_cfg("move_shells", changed, v)
     imgui.text("Projectiles: " .. shells.status_text())
-    changed, v = imgui.checkbox("Research: read what the game keeps about a monster's animations (writes tracks_probe.json)",
+    changed, v = imgui.checkbox(
+        "Research: read what the game keeps about a monster's animations (writes tracks_probe.json, tracks_trail.json)",
         cfg.track_probe == true)
     set_cfg("track_probe", changed, v)
     imgui.text("Motion tracks: " .. tracks.status_text())
@@ -1155,6 +1159,7 @@ if not load_error then
         pcall(scene.restore_hidden)
         pcall(trace.stop, "the scripts were reset")
         pcall(shells.save)
+        pcall(tracks.save)
         pcall(moves.save_all)
         util.flush_log(true)
     end)
