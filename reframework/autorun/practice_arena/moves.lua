@@ -48,6 +48,17 @@ local M = {}
 
 local SPAN = 2.5          -- seconds shown on the timeline
 local TABLE_COLOR = 0xF0E040C0 -- purple: what the game's own animation data says (the row of its own)
+-- The row of the game's own data (in one table: a Lua function holds 200 local names at most).
+-- tab, shots: while a timeline is being built (build_view), the hit table of that monster and what
+-- its animations have been seen to shoot (book.shots) - else nil.
+local row = {
+    SHOT_COLOR = 0xF0E0D040, -- cyan: a projectile
+    SHOT_TOL = 5,            -- (frames) a projectile that appears this close to one seen before in that animation is that one
+    SHOT_DUR = 0.3,          -- how long a projectile is taken to last until that has been seen (s)
+    MAX_SHOTS = 12,          -- projectiles remembered per animation
+    TICK_TOL = 8,            -- (frames) the game's "a projectile is made here" this close to one that was watched is that one
+    tab = nil, shots = nil,
+}
 local TOL_FRAMES = 10     -- hits of one move closer than this are one hit point
 local TOL_SECONDS = 0.18
 local MAX_POINTS = 6
@@ -572,9 +583,24 @@ local function book_for(enum)
     if b then return b end
     -- rates: animation ("bank:id") -> the frames a second it usually plays at on this monster
     -- tele: kind of shell without a hitbox -> the strike it announces (see watch_shells)
-    b = { monster = enum, moves = {}, rates = {}, tele = {}, dirty = false, hb_dirty = false }
+    -- shots: animation -> the projectiles it has been seen to make (see note_shot)
+    b = { monster = enum, moves = {}, rates = {}, tele = {}, shots = {}, dirty = false, hb_dirty = false }
     local saved = util.load_json("moves_" .. enum .. ".json")
     if M.tap then M.tap.loaded("moves_" .. enum .. ".json", saved) end
+    if type(saved) == "table" and type(saved.shots) == "table" then
+        for key, list in pairs(saved.shots) do
+            if type(key) == "string" and type(list) == "table" then
+                local out = {}
+                for _, sh in ipairs(list) do
+                    if type(sh) == "table" and tonumber(sh.f) and type(sh.k) == "string" and #out < row.MAX_SHOTS then
+                        out[#out + 1] = { f = tonumber(sh.f), k = sh.k, n = tonumber(sh.n) or 1, d = tonumber(sh.d),
+                            p = sh.p == true or nil }
+                    end
+                end
+                if #out > 0 then b.shots[key] = out end
+            end
+        end
+    end
     if type(saved) == "table" and type(saved.tele) == "table" then
         for name, t in pairs(saved.tele) do
             if type(name) == "string" and type(t) == "table" and tonumber(t.d) and type(t.shapes) == "table" then
@@ -699,7 +725,7 @@ local function moves_file(b)
             aim = mv.aim, gk = mv.gk, gb = mv.gb }
     end
     return { version = 2, monster = b.monster, moves = out, rates = next(b.rates) and b.rates or nil,
-        tele = next(b.tele) and b.tele or nil }
+        tele = next(b.tele) and b.tele or nil, shots = next(b.shots) and b.shots or nil }
 end
 
 local function hitboxes_file(b)
@@ -787,7 +813,7 @@ function M.forget()
     local enum = focus and focus.enum
     for name, b in pairs(M.books) do
         if enum == nil or name == enum then
-            b.moves, b.tele, b.told = {}, {}, nil
+            b.moves, b.tele, b.told, b.shots = {}, {}, nil, {}
             b.dirty, b.hb_dirty = true, true
             save_book(b)
         end
@@ -2329,6 +2355,78 @@ function geo_hits(hb, tr, elapsed, start_in, hl, now, chained, hits, back, gain)
     return added, e_rec, mapped and speed or nil, mapped and function(t) return ahead(t, e_rec, speed, cut, parts) end or nil
 end
 
+-- The projectiles animation `key` makes, as marks for the row of the game's data: those it has
+-- been seen to make (book.shots: a bar as long as it lasted; one without a hitbox - it only
+-- announces a strike - is no mark), and where nothing was seen yet, the frame at which the game's
+-- own data has it make one (a thin line). Frame f of it is eta0 + (f - f0) / rate seconds away.
+--   from: only what it makes from this frame on (nil: all of it)
+function row.shot_marks(key, f0, rate, eta0, from, chained, hits, now)
+    local shots = row.shots and row.shots[key] or NONE
+    for _, sh in ipairs(shots) do
+        if not sh.p and (not from or sh.f >= from) then
+            local first, dur = eta0 + (sh.f - f0) / rate, sh.d or row.SHOT_DUR
+            if first + dur > -0.15 and first < 10 then
+                hits[#hits + 1] = { at = now + first, n = 2, dur = dur, shot = true, band = true, info = true,
+                    chained = chained, id = sh }
+            end
+        end
+    end
+    local made = row.tab and row.tab.shells[key] or nil
+    if made and made > 0 and (not from or made >= from) then
+        for _, sh in ipairs(shots) do
+            if math.abs(sh.f - made) <= row.TICK_TOL then return end -- (watched: that one)
+        end
+        local first = eta0 + (made - f0) / rate
+        if first > -0.15 and first < 10 then
+            hits[#hits + 1] = { at = now + first, n = 2, dur = 0, shot = true, tick = true, band = true, info = true,
+                chained = chained }
+        end
+    end
+end
+
+-- The game's data for the animations of a move that are still to come. The recording of a move
+-- has its animations in the order they played, with when each began and at which frame (the
+-- reader's own table of the monster's moves): so the stretches in which an animation has attack
+-- hitboxes on (the hit table), and the projectiles it makes, are known before it plays. They come
+-- along the timeline like everything else and are drawn in the row of the game's data - nothing
+-- more: no cue comes of them (the monster may do something else). The animation that is playing
+-- has its own marks (add_table_hits). Asked for 2026-12-27: the row showed a stretch 0.16 s
+-- before it began (it often begins with its animation), where the move had begun a second ago.
+--   eta_of: seconds from now until a moment of the recording (see geo_hits), or nil
+--   seen: the animations done already in this call of add_move_hits (two recordings of one move
+--   share some). Returns it.
+function row.marks_ahead(hb, tr, chained, elapsed, start_in, eta_of, hits, now, seen)
+    local playing = (tr and not chained) and tr.mkey or nil
+    local over = playing ~= nil and hb.mo[playing] ~= nil -- the animations before the one that plays are over
+    for _, o in ipairs(hb.mo_list) do
+        if o.k == playing then
+            over = false
+        elseif not over and not (seen and seen[o.k]) then
+            local ranges = row.tab and row.tab.anims[o.k] or nil
+            if ranges or (row.shots and row.shots[o.k]) or (row.tab and row.tab.shells[o.k]) then
+                seen = seen or {}
+                seen[o.k] = true
+                -- when it begins, and how fast it usually plays
+                local eta0 = eta_of and eta_of(o.t0) or (start_in + usual_time(hb, o.t0) - elapsed)
+                local rate = hb.rates and hb.rates[o.k] or o.rate
+                if eta0 > -0.05 then
+                    for _, r in ipairs(ranges or NONE) do
+                        if r[2] > o.f0 then
+                            local first, last = eta0 + math.max(0, r[1] - o.f0) / rate, eta0 + (r[2] - o.f0) / rate
+                            if first < 10 then
+                                hits[#hits + 1] = { at = now + first, n = 2, dur = last - first, tab = true, band = true,
+                                    info = true, ahead = true, chained = chained, id = r }
+                            end
+                        end
+                    end
+                    row.shot_marks(o.k, o.f0, rate, eta0, o.f0, chained, hits, now)
+                end
+            end
+        end
+    end
+    return seen
+end
+
 -- The hits of one move, from its recording and from hits on the hunter.
 --   tr       : the monster's track when the move is the one running now, else nil
 --   elapsed  : seconds the move has been running (0 for a move still to come)
@@ -2350,9 +2448,13 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
     end
     local covered, begun, close, far = {}, {}, {}, #use > 0
     local gain = aim_gain(mv)
+    local ahead_seen = nil
     for _, hb in ipairs(use) do
         local reach, e_rec, speed, eta_of = NONE, elapsed - start_in, nil, nil
         if hl then reach, e_rec, speed, eta_of = geo_hits(hb, tr, elapsed, start_in, hl, now, chained, hits, 0.15, gain) end
+        if (row.tab or row.shots) and #hb.mo_list > 0 then
+            ahead_seen = row.marks_ahead(hb, tr, chained, elapsed, start_in, eta_of, hits, now, ahead_seen)
+        end
         -- A monster that rears up before it slams its body down has its hitboxes on from the
         -- rearing. Where I stand next to it the recording has them brush me then, a second before
         -- the slam - and as I move, deeper or not at all from one look to the next. In two fights
@@ -2521,7 +2623,8 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
     if tab then
         if tab.shells[tr.mkey] then tr.run_shells = true end
         for i = #hits, first_new, -1 do
-            if ruled_out(tr, tab, hits[i], now) then
+            -- (what the game's data itself says is not ruled on)
+            if not hits[i].tab and not hits[i].shot and ruled_out(tr, tab, hits[i], now) then
                 table.remove(hits, i)
                 M.stats.ruled_out = (M.stats.ruled_out or 0) + 1
             end
@@ -2628,6 +2731,42 @@ end
 -- known before it is there. Its learned hits stay cues as before.
 ------------------------------------------------------------------------
 
+-- What an animation of the monster shoots, by watching: shell `e` has just appeared while the
+-- monster's animation tr.mkey was at tr.frame. Kept per animation (book.shots: frame, kind, how
+-- often, how long it lasts, p: it has no hitbox) for the row of the game's data.
+function row.note_shot(book, tr, e)
+    if not tr.mkey or not tr.frame then return nil end
+    local list = book.shots[tr.mkey]
+    if not list then
+        list = {}
+        book.shots[tr.mkey] = list
+    end
+    local found = nil
+    for _, sh in ipairs(list) do
+        if sh.k == e.name and math.abs(sh.f - tr.frame) <= row.SHOT_TOL then
+            found = sh
+            break
+        end
+    end
+    if found then
+        found.f = round(found.f + (tr.frame - found.f) / (math.min(found.n, 8) + 1), 1)
+        found.n = found.n + 1
+    else
+        found = { f = round(tr.frame, 1), k = e.name, n = 1, p = e.marker or nil }
+        if #list < row.MAX_SHOTS then
+            list[#list + 1] = found
+        else
+            local weakest = 1 -- (of those seen as rarely, the one noted first)
+            for i, sh in ipairs(list) do
+                if sh.n < list[weakest].n then weakest = i end
+            end
+            list[weakest] = found
+        end
+    end
+    book.dirty = true
+    return found
+end
+
 -- Once per game update: the shells of the watched monsters that are live now (shells.take).
 local function watch_shells(live, now)
     for _, sh in ipairs(live) do
@@ -2659,6 +2798,7 @@ local function watch_shells(live, now)
                     x = first[1], y = first[2], z = first[3] }
                 ws.by[sh.id] = e
                 ws.list[#ws.list + 1] = e
+                e.shot = row.note_shot(book_for(tr.enum), tr, e)
                 if not e.marker then
                     -- a hitbox. Was it announced: by a shell without one that appeared a moment ago
                     -- at this very place?
@@ -2713,6 +2853,10 @@ local function watch_shells(live, now)
                 local gone
                 if e.marker then gone = now - e.first > TELE_AGE else gone = now - e.last > TELE_GONE end
                 if gone then
+                    if e.shot and not e.marker then -- how long a projectile of this animation lasts
+                        local sh, d = e.shot, e.last - e.first
+                        sh.d = round(sh.d and (sh.d + (d - sh.d) / math.min(sh.n, 8)) or d, 2)
+                    end
                     if e.by then -- an announced strike has ended: how long it lasted
                         local t = book_for(tr.enum).tele[e.by.name]
                         if t and t.to == e.name then
@@ -2818,6 +2962,8 @@ local function build_view(now)
     end
     local hits = {}
     local strikes = announced(tr, now)
+    row.tab = (M.use_table and tr.mkey) and table_of(tr) or nil
+    row.shots = row.tab and book_for(tr.enum).shots or nil
     add_move_hits(mv, tr, elapsed, 0, hl, 99, false, hits, now)
     for _, a in ipairs(strikes) do
         hits[#hits + 1] = { at = now + a.eta, n = 2, dur = a.dur, shell = true, id = a.e, mv = mv, info = (not a.on) or nil }
@@ -2831,9 +2977,16 @@ local function build_view(now)
     end
     local next_name, next_p, next_loose = add_chain(book_for(tr.enum), mv, elapsed, 0, 1, 1, hits, now, hl_next, nil, tr)
     local from_table = add_table_hits(tr, mv, hl, hits, now)
+    -- (the projectiles of the animation that plays, in the row of the game's data)
+    if row.tab and tr.mkey and tr.frame then
+        local n0 = #hits
+        row.shot_marks(tr.mkey, tr.frame, tr.rate, 0, nil, false, hits, now)
+        for i = n0 + 1, #hits do hits[i].mv = mv end
+    end
     -- the row of the game's own data on the screen (see draw): what is known about the animation
     -- that plays - "on": it switches attack hitboxes on; "none": it does not; "unknown"
-    local tab = (M.use_table and tr.mkey) and table_of(tr) or nil
+    local tab = row.tab
+    row.tab, row.shots = nil, nil
     local table_row = tab and ((tab.anims[tr.mkey] and "on") or (tab.len[tr.mkey] and "none") or "unknown") or nil
     table.sort(hits, function(a, b) return a.at < b.at end)
     M.view = {
@@ -3317,6 +3470,19 @@ function M.draw()
         local ry = y0 - row_h
         local live = false
         draw.filled_rect(x0, ry, w, lane_h, 0xC0202020)
+        -- (the projectiles first, in cyan: where a hitbox of the body is on at the same time, that shows)
+        for _, hit in ipairs(v.hits) do
+            if hit.shot then
+                local a = line_x + (hit.at - now) * px_per_s
+                local b = math.min(x0 + w, a + (hit.dur or 0) * px_per_s)
+                if hit.tick then
+                    if a >= x0 and a <= x0 + w then draw.filled_rect(a - 1, ry + 2, 3, lane_h - 4, row.SHOT_COLOR) end
+                else
+                    a = math.max(x0, a)
+                    if b > a then draw.filled_rect(a, ry + 2, math.max(3, b - a), lane_h - 4, row.SHOT_COLOR) end
+                end
+            end
+        end
         for _, hit in ipairs(v.hits) do
             if hit.tab then
                 local a = math.max(x0, line_x + (hit.at - now) * px_per_s)
@@ -3369,7 +3535,7 @@ function M.draw()
                 draw.filled_rect(a, y0, b - a, 3, 0xE020C0FF)
                 draw.filled_rect(a, y0 + bar_h - 3, b - a, 3, 0xE020C0FF)
             end
-        elseif hit.tab then
+        elseif hit.tab or hit.shot then
             -- (what the game's animation data says has a row of its own, above)
         elseif hit.n >= 2 or M.show_single or hit.info then
             local hx = line_x + (hit.at - now) * px_per_s

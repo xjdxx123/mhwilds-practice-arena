@@ -1085,6 +1085,7 @@ do
     -- the hitbox off in between: two attacks. Move 55, animation 996, comes down a sixth of a
     -- second after the brush.)
     attack_balls[6] = ball(700960, function()
+        if st.mot == 998 then return vec(0, 1.0, 3) end -- (move 56: a wind-up, animation 997, then this strike)
         if st.frame <= 40 then return vec(0, 1.0, 4.3) end
         if st.frame < (st.mot == 996 and 51 or 80) then return vec(0, 6.0, 4.3) end
         return vec(0, 1.0, 3)
@@ -1179,7 +1180,8 @@ do
                 activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 10 and 1 or 0, 0, 105 })
             end
             if ((st.idx == 53 or st.idx == 55) and st.frame >= 30 and st.frame <= 100)
-                or (st.idx == 54 and ((st.frame >= 30 and st.frame <= 40) or (st.frame >= 80 and st.frame <= 100))) then
+                or (st.idx == 54 and ((st.frame >= 30 and st.frame <= 40) or (st.frame >= 80 and st.frame <= 100)))
+                or (st.idx == 56 and st.mot == 998 and st.frame >= 10 and st.frame <= 30) then
                 activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 30 and 1 or 0, 0, 106 })
             end
             moves.update(f)
@@ -3399,6 +3401,185 @@ do
         hpos = vec(0, 0, 0)
         tick(12)
         logs[#logs + 1] = "harness: cues that came early ok"
+    end)()
+    -- The row of the game's data shows what is still to come: the stretches of the animations that
+    -- follow in the move (the recording has their order), those of the move that is expected
+    -- next, and the projectiles an animation makes. (In a function of its own, as above.)
+    ;(function()
+        local shells = require("practice_arena.shells")
+        local real_take, real_load4 = shells.take, json.load_file
+        local live_now = {}
+        shells.take = function()
+            local ids, out = {}, {}
+            for id in pairs(live_now) do ids[#ids + 1] = id end
+            table.sort(ids)
+            for i, id in ipairs(ids) do
+                local sh = live_now[id]
+                out[i] = { key = 800000 + id, id = id, owner = 700800, name = sh.name, sets = sh.sets, shapes = sh.shapes }
+            end
+            return out
+        end
+        -- the game's data: animation 998 has attack hitboxes on from frame 10 to 30; 997 makes a
+        -- projectile at frame 20, 998 at frame 44
+        local my_table = { version = 3, monster = "EM0099_00_0", n = 1, listed = 4,
+            anims = { ["1:998"] = { { 10, 30, 6 } } }, shells = { ["1:997"] = 20, ["1:998"] = 44 },
+            len = { ["1:997"] = 40, ["1:998"] = 60 }, trees = {}, blends = 0 }
+        json.load_file = function(path)
+            if path == "PracticeArena/hit_table_EM0099_00_0.json" then return deep_copy(my_table) end
+            return real_load4(path)
+        end
+        local book = moves.books["EM0099_00_0"]
+        local function row_marks(view)                -- what the row of the game's data holds: body, shot, tick
+            local body, shot, tick = {}, {}, {}
+            for _, h in ipairs(view.hits) do
+                if h.tab then body[#body + 1] = h elseif h.tick then tick[#tick + 1] = h elseif h.shot then shot[#shot + 1] = h end
+            end
+            return body, shot, tick
+        end
+        names[56], names[57] = "cEm0099ActThrust", "cEm0099ActCrouch"
+        hpos = vec(0, 0, 3)
+        -- the move, watched once: 30 frames of wind-up, then the strike
+        -- (the strike's animation does not begin at its frame 0, but at its frame 6)
+        local function strike() st.mot, st.frame = 998, 6 end
+        local function thrust(frames_of_strike)
+            start(56, 997); tick(30)
+            strike()
+            tick(frames_of_strike or 50)
+        end
+        start(7, 100); tick(200)
+        thrust()
+        start(7, 100); tick(200)
+        local th = book.moves["2/56"]
+        assert(th and th.hbs and #th.hbs[1].mo_list == 2 and th.hbs[1].mo_list[2].k == "1:998",
+            "the recording has the animations of the move in their order")
+        -- switched off: nothing of this
+        start(56, 997); tick(6)
+        local body, shot, tick_marks = row_marks(moves.view)
+        assert(#body == 0 and #shot == 0 and #tick_marks == 0, "the game's data switched off: no marks of it")
+        start(7, 100); tick(200)
+        -- switched on: the stretch of the strike is in the row while the wind-up still plays
+        moves.use_table = true
+        moves.table_ready("EM0099_00_0")
+        start(56, 997); tick(6)
+        body, shot, tick_marks = row_marks(moves.view)
+        local f0 = th.hbs[1].mo_list[2].f0
+        assert(math.abs(f0 - 7) < 1.5, "the frame the strike's animation began at: " .. tostring(f0))
+        assert(#body == 1 and body[1].ahead and body[1].band and body[1].info
+            and math.abs((body[1].at - clock) - ((30 - 6) / 60 + (10 - f0) / 60)) < 0.06 and math.abs(body[1].dur - 20 / 60) < 0.03,
+            "the strike's stretch, while the wind-up plays: " .. #body .. " " .. tostring(body[1] and body[1].at - clock))
+        local due, wait = moves.lane_state({ s = 0, e = 2 }, { body[1] }, clock)
+        assert(due == false and wait == nil, "it is in the row of the game's data, and no cue")
+        -- the game's own "a projectile is made here", for the animation that plays and for the one to come
+        assert(#tick_marks == 2 and math.abs((tick_marks[1].at - clock) - (20 - 6) / 60) < 0.03
+            and math.abs((tick_marks[2].at - clock) - ((30 - 6) / 60 + (44 - f0) / 60)) < 0.06 and tick_marks[2].dur == 0,
+            "where the game's data has an animation make a projectile: a line: " .. #tick_marks)
+        -- drawn: purple for the stretch, cyan for the lines - all in the row (y 1043 .. 1061)
+        draw.log = {}
+        moves.draw()
+        local purple, cyan, thin, red = 0, 0, 0, 0
+        for _, d in ipairs(draw.log) do
+            if d.h and d.y == 1045 and d.h == 14 then
+                if d.c & 0xFFFFFF == 0xE040C0 then purple = purple + 1 end
+                if d.c & 0xFFFFFF == 0xE0D040 then
+                    cyan = cyan + 1
+                    if d.w == 3 then thin = thin + 1 end
+                end
+            end
+            if d.h and d.c & 0xFFFFFF == 0x3030FF then red = red + 1 end
+        end
+        draw.log = nil
+        assert(purple == 1 and cyan == 2 and thin == 2 and red == 0,
+            "drawn in the row, and nowhere else: " .. purple .. " " .. cyan .. " " .. thin .. " " .. red)
+        -- the strike begins: its stretch is the playing animation's now - one mark, not two
+        tick(24)
+        strike()
+        tick(2)
+        body = row_marks(moves.view)
+        assert(#body == 1 and not body[1].ahead and math.abs((body[1].at - clock) - (10 - st.frame) / 60) < 0.03,
+            "the strike plays: one mark for its stretch: " .. #body)
+        tick(60)
+        start(7, 100); tick(200)
+        -- a recording of the move that is expected next: its stretches too (the crouch is always
+        -- followed by the thrust, after a second)
+        for _ = 1, 3 do
+            start(57, 999); tick(60)
+            thrust()
+            start(7, 100); tick(200)
+        end
+        start(57, 999); tick(20)
+        body = row_marks(moves.view)
+        assert(moves.view.next_name and moves.view.next_name:find("Thrust", 1, true) and #body == 1 and body[1].chained
+            and body[1].ahead and math.abs((body[1].at - clock) - ((60 - 20) / 60 + 30 / 60 + (10 - f0) / 60)) < 0.12,
+            "the stretch of the move that is expected next: " .. #body .. " " .. tostring(body[1] and body[1].at - clock))
+        tick(40)
+        thrust()
+        start(7, 100); tick(200)
+
+        -- Projectiles: what an animation makes is learned by watching - which kind, at which frame,
+        -- for how long - and is in the row from then on
+        local function beam(id) live_now[id] = { name = "Em0099_Shell#RAY", sets = "3y", shapes = { { 40, 0, 40, 0.8, 40, 0, 49 } } } end
+        local function sign(id) live_now[id] = { name = "Em0099_Shell#SIGN", sets = "p", shapes = { { 40, 0, 40, 0 } } } end
+        start(56, 997); tick(30)
+        strike()
+        tick(14); sign(1); tick(22); live_now[1] = nil; beam(2); tick(18); live_now[2] = nil; tick(12)
+        start(7, 100); tick(200)
+        local seen = book.shots["1:998"]
+        assert(seen and #seen == 2 and seen[1].p == true and seen[1].k == "Em0099_Shell#SIGN" and math.abs(seen[1].f - 21) < 2
+            and seen[2].p == nil and seen[2].k == "Em0099_Shell#RAY" and math.abs(seen[2].f - 43) < 2 and seen[2].n == 1
+            and math.abs(seen[2].d - 0.3) < 0.05,
+            "what the strike's animation makes, watched: a sign at frame 21, a beam at 43 that lasts 0.3 s: " .. tostring(seen and #seen)
+            .. " " .. tostring(seen and seen[1] and seen[1].f) .. " " .. tostring(seen and seen[2] and seen[2].f))
+        start(56, 997); tick(6)
+        body, shot, tick_marks = row_marks(moves.view)
+        assert(#shot == 1 and shot[1].id == seen[2] and math.abs((shot[1].at - clock) - ((30 - 6) / 60 + (seen[2].f - f0) / 60)) < 0.06
+            and math.abs(shot[1].dur - seen[2].d) < 0.01 and shot[1].info and shot[1].band,
+            "the beam of the animation to come is in the row, as long as it lasts: " .. #shot)
+        assert(#tick_marks == 1 and math.abs((tick_marks[1].at - clock) - (20 - 6) / 60) < 0.03,
+            "the game's line for frame 44 has given way to the beam that was watched; the sign is no mark: " .. #tick_marks)
+        -- the strike plays: the beam by the frame of the playing animation
+        tick(24)
+        strike()
+        tick(7)
+        body, shot = row_marks(moves.view)
+        assert(#shot == 1 and math.abs((shot[1].at - clock) - (seen[2].f - st.frame) / 60) < 0.03,
+            "the beam of the animation that plays: " .. #shot)
+        -- seen again, three frames later in the animation: the same one
+        tick(32); beam(3); tick(18); live_now[3] = nil; tick(12)
+        assert(#seen == 2 and seen[2].n == 2 and math.abs(seen[2].f - 44.5) < 2, "seen again: the same projectile: " .. seen[2].n
+            .. " " .. tostring(seen[2].f))
+        start(7, 100); tick(200)
+        -- (with the game's data switched off there is no row, and nothing of this)
+        moves.use_table = false
+        start(56, 997); tick(6)
+        body, shot, tick_marks = row_marks(moves.view)
+        assert(#body == 0 and #shot == 0 and #tick_marks == 0 and moves.view.table_row == nil, "switched off again: nothing")
+        tick(100)
+        start(7, 100); tick(200)
+        moves.use_table = true
+        -- kept with the moves, and read again
+        moves.save_all()
+        local file = saved_tables["PracticeArena/moves_EM0099_00_0.json"]
+        assert(file.shots and #file.shots["1:998"] == 2 and file.shots["1:998"][2].k == "Em0099_Shell#RAY", "saved with the moves")
+        local copy = deep_copy(file)
+        copy.shots["1:998"][3] = { f = "x" }
+        copy.shots["1:9"] = "x"
+        json.load_file = function(path)
+            if path == "PracticeArena/moves_EM0099_00_0.json" then return deep_copy(copy) end
+            if path == "PracticeArena/hit_table_EM0099_00_0.json" then return deep_copy(my_table) end
+            return real_load4(path)
+        end
+        moves.books["EM0099_00_0"] = nil
+        start(7, 100); tick(5)
+        book = moves.books["EM0099_00_0"]
+        assert(book.shots["1:998"] and #book.shots["1:998"] == 2 and book.shots["1:998"][1].p == true
+            and book.shots["1:998"][2].d and book.shots["1:9"] == nil, "and read back")
+        moves.forget()
+        assert(next(moves.books["EM0099_00_0"].shots) == nil, "forgetting a monster forgets what its animations shoot")
+        json.load_file, shells.take = real_load4, real_take
+        moves.use_table = false
+        hpos = vec(0, 0, 0)
+        tick(12)
+        logs[#logs + 1] = "harness: the game's data ahead of its time ok"
     end)()
 
     -- a dead monster is dropped
