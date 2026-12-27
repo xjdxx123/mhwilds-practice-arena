@@ -114,6 +114,9 @@ local TELE_LEAD = 0.5     -- an announcement is one that comes at least this lon
 local TELE_DUR = 0.3      -- how long a strike lasts until that has been seen (s)
 local SHELL_WINDOW = 0.4  -- a projectile live this close (s) to a learned projectile hit's moment may be that hit
 local SHELL_MISS = 2      -- times a learned projectile hit's moment came with no projectile there before it goes
+local WOLF_WEIGHT = 4     -- a learned projectile hit that cried wolf more than a quarter as often as it hit goes
+local WOLF_LEAD = 0.5     -- a cue that is up this close (s) to its moment has told me to act
+local WOLF_NEAR = 1.0     -- a projectile's hitbox this close (m) to me was "at me"
 local MAX_TELE_SHAPES = 8
 M.TABLE_REACH = 12        -- further than this (m) from the monster, a hit of the table is shown faintly
 M.TELE_ON = 2             -- an announced strike is a cue when its hitbox will be on me (2) / within a step of me (1)
@@ -602,7 +605,7 @@ local function book_for(enum)
                                 n = tonumber(p.n) or 1, dur = tonumber(p.dur),
                                 src = (p.src == "body" or p.src == "shell") and p.src or nil,
                                 kind = type(p.kind) == "string" and p.kind or nil,
-                                seen = tonumber(p.seen), miss = tonumber(p.miss) }
+                                seen = tonumber(p.seen), miss = tonumber(p.miss), fa = tonumber(p.fa) }
                         end
                     end
                 end
@@ -1496,6 +1499,7 @@ local function learn(tr, ev)
         book.dirty = true
     end
     if found.miss then found.miss = nil end -- (it does come: see add_move_hits)
+    if found.fa then found.fa = nil end
     tr.bumped[found] = true
     tr.burst = { p = found, first = ev.t, last = ev.t, book = book }
     if counted then
@@ -2386,6 +2390,9 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
             end
             -- no projectile was there when its moment came, again and again: it was chance
             if (p.miss or 0) >= SHELL_MISS and (p.miss or 0) > (p.seen or 0) then hide = true end
+            -- it was up as a cue, its moment came and nothing touched me (see audit_close) - too
+            -- often for the few times it has hit: once for a hit taken two or three times
+            if (p.fa or 0) * WOLF_WEIGHT > p.n then hide = true end
         end
         if not hide and others and p.mkey then
             -- a hit learned in the OTHER animation of this move (its left hand, say): not in this run
@@ -2566,10 +2573,22 @@ local function watch_shells(live, now)
         if tr and not sh.own and first then
             local ws = tr.shells
             if not ws then
-                ws = { by = {}, list = {} }
+                ws = { by = {}, list = {}, kind_t = {} }
                 tr.shells = ws
             end
             local e = ws.by[sh.id]
+            -- (when a projectile of this kind was last live with a hitbox, and when one was last at me)
+            if sh.sets ~= "p" then
+                ws.kind_t[tostring(sh.name)] = now
+                local pos = me.pos
+                for _, s in ipairs(pos and sh.shapes or NONE) do
+                    if math.min(hitbox.distance(s, pos.x, pos.y + 0.5, pos.z), hitbox.distance(s, pos.x, pos.y + 1.3, pos.z))
+                        <= HUNTER_RADIUS + WOLF_NEAR then
+                        ws.near_t = now
+                        break
+                    end
+                end
+            end
             if e then
                 e.last = now
             else
@@ -2795,11 +2814,35 @@ local function audit_move(c, name)
     return m
 end
 
+-- A learned projectile hit told me to act (its cue was up within WOLF_LEAD of its moment - whether
+-- it stayed up to the end or was taken back with the move), and nothing touched me: it cried
+-- wolf, and loses trust (see add_move_hits). Not when a hitbox of one of the monster's
+-- projectiles was at me at that moment (it may have gone through me: after a hit that hurt
+-- nothing can touch me for a while), and not when a projectile of its kind was there, wherever:
+-- then it was real, and passed me by.
+local function audit_wolf(e, down)
+    local p = e.shell and type(e.id) == "table" and e.id.src == "shell" and e.id or nil
+    if not p or not audit.tr then return end
+    local ws = audit.tr.shells
+    if ws then
+        if ws.near_t and ws.near_t >= e.at - SHELL_WINDOW then return end
+        local there = p.kind and ws.kind_t[p.kind] or nil
+        if there and there >= e.at - SHELL_WINDOW then return end
+    elseif down then
+        return -- (projectiles are not being followed, and nothing could touch me: nothing is known)
+    end
+    p.fa = (p.fa or 0) + 1
+    M.stats.wolf = (M.stats.wolf or 0) + 1
+    book_for(audit.tr.enum).dirty = true
+end
+
 -- A mark has left the timeline, or its moment has passed.
 local function audit_close(e)
     if e.hit or not e.first then return end
     local c = M.stats.cue
     local shown = e.glast - e.first
+    local down = me.hit_t and e.at - me.hit_t > -0.2 and e.at - me.hit_t < DOWN_TIME -- I had just been hit
+    if e.prompted and not e.touched then audit_wolf(e, down) end
     if e.glast >= e.at - 0.1 and shown >= 0.2 then
         if e.touched then return end -- the second mark of a hit that lasted: it did come
         if me.hit_t and e.at - me.hit_t > -0.2 and e.at - me.hit_t < DOWN_TIME then
@@ -2816,6 +2859,7 @@ local function audit_close(e)
         audit_log(c, { name = e.name, what = "false alarm", src = e.shell and "shell" or e.src, chained = e.chained or nil,
             shown = round(shown, 2), at = e.where, turn = turn ~= 0 and turn or nil, stuck = e.stuck or nil,
             t = e.t0 and round(e.at - e.t0, 2) or nil, clock = round(e.at, 2) }, c.false_log, AUDIT_FALSE_LOG)
+
     elseif e.gone and shown >= 0.3 then
         c.withdrawn = c.withdrawn + 1
     end
@@ -2881,6 +2925,8 @@ local function audit_view(now)
                     end
                     -- the most the monster was taken to turn toward me for this cue
                     if hit.turn and math.abs(hit.turn) > (e.turn or 0) then e.turn = math.abs(hit.turn) end
+                    -- (ahead of its moment: a mark that is only there once the hit has come told me nothing)
+                    if hit.at - now <= WOLF_LEAD and hit.at - now >= 0.05 and not hit.chained then e.prompted = true end
                     e.gmark = now
                 elseif e.gmark ~= now and e.mark ~= now then
                     e.at, e.dur = hit.at, hit.dur or 0

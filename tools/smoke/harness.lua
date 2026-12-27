@@ -2914,6 +2914,34 @@ do
         names[41], names[42] = "cEm0099ActStorm", "cEm0099ActHowl"
         assert(moves.use_shells == true, "projectiles are judged by where I stand unless that is switched off")
 
+        -- A learned projectile hit that told me to act, and nothing came, has cried wolf. First, while
+        -- no projectile of this monster has been followed: nothing touching me is all there is to go
+        -- by - and when I have just been hit (nothing can touch me then) that says nothing.
+        names[46] = "cEm0099ActSpit"
+        local function body_hit()
+            h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+            tick(1)
+        end
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(46, 930); tick(30); shell_hit(nil)
+        end
+        local spit = book.moves["2/46"].pts[1]
+        assert(spit.src == "shell" and spit.n == 2 and spit.fa == nil, "a projectile hit taken twice: " .. tostring(spit.n))
+        local wolves = moves.stats.wolf or 0
+        start(7, 100); tick(200)
+        start(46, 930); tick(3); body_hit(); tick(70)
+        assert(spit.fa == nil, "nothing is known of its projectiles, and nothing could touch me: " .. tostring(spit.fa))
+        start(7, 100); tick(200)
+        start(46, 930); tick(20)
+        assert(#marks(moves.view, "learned") == 1, "a cue, as before")
+        tick(80)
+        assert(spit.fa == 1 and moves.stats.wolf == wolves + 1, "on my feet, and nothing touched me: it cried wolf: " .. tostring(spit.fa))
+        start(7, 100); tick(200)
+        start(46, 930); tick(20)
+        assert(#marks(moves.view, "learned") == 0, "once, for a hit taken twice: it is not shown any more")
+
         -- a volley nobody has seen: a shell without a hitbox, and a second later a ball at its place
         hpos = vec(30, 0, 30)
         start(7, 100); tick(200)
@@ -2996,12 +3024,14 @@ do
         start(42, 910); tick(30); shell_hit(nil)
         local howl = book.moves["2/42"].pts[1]
         assert(howl.src == "shell" and howl.kind == nil and howl.miss == nil, "a hit by a projectile nobody followed")
+        howl.n = 20 -- (a hit taken often: crying wolf a few times does not take it away - see below)
         for run = 1, 2 do
             start(7, 100); tick(200)
             start(42, 910); tick(20)
             assert(#marks(moves.view, "learned") == 1, "shown as before, run " .. run)
             tick(60)
             assert(howl.miss == run and howl.seen == nil, "its moment came and no projectile was there: " .. tostring(howl.miss))
+            assert(howl.fa == run, "and it had told me to act: " .. tostring(howl.fa))
         end
         start(7, 100); tick(200)
         start(42, 910); tick(20)
@@ -3012,7 +3042,7 @@ do
         moves.use_shells = true
         -- being hit there again brings it back
         tick(10); shell_hit(nil)
-        assert(howl.miss == nil and howl.n == 2, "hit there again: it does come")
+        assert(howl.miss == nil and howl.fa == nil and howl.n == 21, "hit there again: it does come")
         start(7, 100); tick(200)
         start(42, 910); tick(20)
         assert(#marks(moves.view, "learned") == 1, "and is shown again")
@@ -3026,6 +3056,115 @@ do
         gone(11); bolt(12, 40, 40); tick(18); gone(12); tick(40)
         assert(howl.seen == 1 and howl.miss == 1, "only an announced strike was there: " .. tostring(howl.seen)
             .. " " .. tostring(howl.miss))
+        assert(howl.fa == 2, "(neither projectile was of a kind it is known to be, or at me: " .. tostring(howl.fa) .. ")")
+
+        -- Crying wolf, with the monster's projectiles followed. A cue that is taken back with its
+        -- move a moment before its time had told me to act all the same.
+        names[45] = "cEm0099ActSnarl"
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(45, 920); tick(30); shell_hit(nil)
+        end
+        local snarl = book.moves["2/45"].pts[1]
+        assert(#book.moves["2/45"].pts == 1 and snarl.n == 2 and snarl.fa == nil, "a projectile hit taken twice: " .. tostring(snarl.n))
+        start(7, 100); tick(200)
+        start(45, 920); tick(22)
+        assert(#marks(moves.view, "learned") == 1, "a cue, a moment before its time")
+        start(7, 100); tick(60)
+        assert(snarl.fa == 1, "taken back with its move, and nothing came: " .. tostring(snarl.fa))
+        tick(140)
+        start(45, 920); tick(20)
+        assert(#marks(moves.view, "learned") == 0, "not shown any more")
+        -- a cue that never came close to its time told me nothing
+        names[47] = "cEm0099ActGrowl"
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(47, 940); tick(90); shell_hit(nil)
+        end
+        local growl = book.moves["2/47"].pts[1]
+        start(7, 100); tick(200)
+        start(47, 940); tick(20)
+        assert(growl.n == 2 and #marks(moves.view, "learned") == 1, "a cue, more than a second ahead")
+        start(7, 100); tick(200)
+        assert(growl.fa == nil, "its move ended long before its time: " .. tostring(growl.fa))
+        start(47, 940); tick(70)
+        start(7, 100); tick(200)
+        assert(growl.fa == 1, "a third of a second before its time: " .. tostring(growl.fa))
+        -- a projectile's hitbox at me at its moment (it may have gone through me): no wolf
+        snarl.fa = nil
+        start(45, 920); tick(25); bolt(40, 9.5, 8, "Em0099_Shell#STRAY"); tick(10); gone(40); tick(60)
+        assert(snarl.fa == nil, "something was at me: " .. tostring(snarl.fa))
+        -- the hit is of a kind that is followed, and one of that kind is there at its moment, far
+        -- from me: it was real, and passed me by
+        start(7, 100); tick(200)
+        start(45, 920); tick(29); bolt(41, 8, 8, "Em0099_Shell#STRAY"); tick(1); shell_hit(41); gone(41)
+        assert(snarl.kind == "Em0099_Shell#STRAY" and snarl.n == 3, "the kind of projectile that hit: " .. tostring(snarl.kind))
+        snarl.n = 4
+        start(7, 100); tick(200)
+        start(45, 920); tick(25); bolt(42, 40, 40, "Em0099_Shell#STRAY"); tick(10); gone(42); tick(60)
+        assert(snarl.fa == nil, "one of its kind was there, elsewhere: " .. tostring(snarl.fa))
+        -- one of another kind, elsewhere, says nothing about it. Twice, for a hit taken four times
+        start(7, 100); tick(200)
+        start(45, 920); tick(25); beam(43, 40, 40); tick(10); gone(43); tick(60)
+        assert(snarl.fa == 1, "another kind, elsewhere: " .. tostring(snarl.fa))
+        start(7, 100); tick(200)
+        start(45, 920); tick(20)
+        assert(#marks(moves.view, "learned") == 1, "once is not enough for a hit taken four times")
+        tick(70)
+        assert(snarl.fa == 2, "twice: " .. tostring(snarl.fa))
+        start(7, 100); tick(200)
+        start(45, 920); tick(20)
+        assert(#marks(moves.view, "learned") == 0, "twice is")
+        -- I have just been hit, and nothing of the monster's is at me: it cries wolf all the same
+        tick(10); shell_hit(nil)
+        assert(snarl.fa == nil and snarl.n == 5, "hit there again: " .. tostring(snarl.n))
+        start(7, 100); tick(200)
+        start(45, 920); tick(3); body_hit(); tick(70)
+        assert(snarl.fa == 1, "down, and nothing was at me: " .. tostring(snarl.fa))
+        -- ... but not when a projectile's hitbox was: it may have gone through me
+        start(7, 100); tick(200)
+        start(45, 920); tick(3); body_hit(); tick(21); bolt(44, 8, 8.5, "Em0099_Shell#OTHER"); tick(10); gone(44); tick(60)
+        assert(snarl.fa == 1, "down, and something was at me: " .. tostring(snarl.fa))
+        -- a hit that goes on runs over the mark of a second hit: that one was touched - no wolf
+        names[48] = "cEm0099ActDrone"
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(48, 950); tick(30); shell_hit(nil); tick(19); shell_hit(nil)
+        end
+        local drone = book.moves["2/48"].pts
+        assert(#drone == 2 and drone[1].n == 2 and drone[2].n == 2, "two projectile hits in one move: " .. #drone)
+        start(7, 100); tick(200)
+        start(48, 950); tick(30)
+        for _ = 1, 22 do shell_hit(nil) end
+        tick(80)
+        assert(drone[1].fa == nil and drone[2].fa == nil, "one hit that lasted over both marks: neither cried wolf")
+        -- a hit of the monster's body is not judged this way (where I stand decides that)
+        names[51] = "cEm0099ActNip"
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(51, 980); tick(30); body_hit()
+        end
+        local nip = book.moves["2/51"].pts[1]
+        start(7, 100); tick(200)
+        start(51, 980); tick(20)
+        assert(nip.n == 2 and nip.src ~= "shell" and #moves.view.hits >= 1, "a learned hit that is no projectile's: a cue")
+        tick(80)
+        assert(nip.fa == nil, "only a projectile's hit can cry wolf: " .. tostring(nip.fa))
+        -- a forecast for the move that is expected next told me nothing if that move never came
+        names[49], names[50] = "cEm0099ActWind", "cEm0099ActSpark"
+        for _ = 1, 3 do
+            start(7, 100); tick(200)
+            start(49, 960); tick(60)
+            start(50, 970); tick(24); shell_hit(nil)
+        end
+        local spark = book.moves["2/50"].pts[1]
+        start(7, 100); tick(200)
+        start(49, 960); tick(75)
+        local forecast = marks(moves.view, "learned")
+        assert(spark.n == 3 and #forecast == 1 and forecast[1].chained and forecast[1].at - clock <= 0.45,
+            "the hit of the move that is due next, as a forecast: " .. #forecast)
+        start(7, 100); tick(100)
+        assert(spark.fa == nil, "the move never came: its hit did not cry wolf: " .. tostring(spark.fa))
 
         -- kept with the moves, and read again
         moves.save_all()
@@ -3044,7 +3183,8 @@ do
         book = moves.books["EM0099_00_0"]
         local again = book.moves["2/42"].pts[1]
         assert(book.tele[MARK].d == t.d and book.tele[MARK].shapes[1][4] == 2.0 and book.tele["Em0099_Shell#BROKEN"] == nil
-            and book.moves["2/41"].pts[1].kind == BOLT and again.seen == 1 and again.miss == 1,
+            and book.moves["2/41"].pts[1].kind == BOLT and again.seen == 1 and again.miss == 1 and again.fa == 2
+            and book.moves["2/45"].pts[1].fa == 1,
             "and read back - without what is not a ball")
         json.load_file = real_load3
 
