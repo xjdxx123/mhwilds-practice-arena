@@ -454,11 +454,16 @@ local notes_drawn = 0
 draw = {
     world_to_screen = function(v) assert(type(v.x) == "number"); return { x = 1, y = 2 } end,
     line = function(x1, y1, x2, y2, c) assert(type(x1) == "number" and type(c) == "number") end,
+    -- (draw.log: a list, while a test wants to see what is drawn)
     text = function(t, x, y, c)
         assert(type(t) == "string" and type(x) == "number" and type(c) == "number")
         notes_drawn = notes_drawn + 1
+        if draw.log then draw.log[#draw.log + 1] = { t = t, x = x, y = y, c = c } end
     end,
-    filled_rect = function(x, y, w, h, c) assert(type(x) == "number" and type(h) == "number" and type(c) == "number") end,
+    filled_rect = function(x, y, w, h, c)
+        assert(type(x) == "number" and type(h) == "number" and type(c) == "number")
+        if draw.log then draw.log[#draw.log + 1] = { x = x, y = y, w = w, h = h, c = c } end
+    end,
 }
 
 local cb = { frame = {}, ui = {}, update = {}, reset = {}, save = {} }
@@ -2527,12 +2532,52 @@ do
             return n
         end
         local c = moves.stats.cue
+        -- What is on the screen: the game's data has a row of its own above the rows of my moves
+        -- (the screen is 2560 x 1440: the rows begin at y 1065, the row of the game's data is at
+        -- 1043, "now" is at x 1051 and a second is 283.2 wide).
+        local function drawn()
+            draw.log = {}
+            moves.draw()
+            local log = draw.log
+            draw.log = nil
+            return log
+        end
+        local function purple(log)                    -- the purple that is drawn: bars in the row, and anything else
+            local bars, other, lit = {}, 0, false
+            for _, d in ipairs(log) do
+                if d.h and d.c & 0xFFFFFF == 0xE040C0 then
+                    if d.y == 1045 and d.h == 14 then
+                        bars[#bars + 1] = d
+                    elseif d.y == 1043 and d.h == 18 and d.w == 190 then
+                        lit = true
+                    else
+                        other = other + 1
+                    end
+                end
+            end
+            return bars, other, lit
+        end
+        local function text_drawn(log, text)
+            for _, d in ipairs(log) do
+                if d.t == text then return d end
+            end
+            return nil
+        end
         hpos = vec(0, 0, 3)
         -- switched off: no mark, and the file is not read
         start(7, 100); tick(200)
         start(30, 800); tick(6)
         assert(#moves.view.hits == 0 and table_reads == 0 and moves.view.from_table == nil,
             "switched off, the table says nothing and is not read: " .. #moves.view.hits .. " " .. table_reads)
+        local log = drawn()
+        local function title_of(drawn_log)
+            for _, d in ipairs(drawn_log) do
+                if d.t then return d end -- (the title is the first text that is drawn)
+            end
+            return nil
+        end
+        assert(not text_drawn(log, "Hitbox on (game data)") and #purple(log) == 0 and title_of(log) and title_of(log).y == 1043,
+            "switched off: no row for the game's data: " .. tostring(title_of(log) and title_of(log).t))
         -- switched on: a cue for the stretch of the animation that plays, from its first frame on
         moves.use_table = true
         tick(1)
@@ -2542,9 +2587,34 @@ do
         assert(math.abs((v.hits[1].at - clock) - (30 - 7) / 60) < 0.02 and math.abs(v.hits[1].dur - 15 / 60) < 0.02,
             "when its hitboxes go live, and for how long: " .. tostring(v.hits[1].at - clock) .. " " .. tostring(v.hits[1].dur))
         assert(v.hits[1].mv == moves.books["EM0099_00_0"].moves["2/30"], "it is a mark of the running move")
-        moves.draw()
+        -- on the screen: a row of its own, with the stretch as a thick purple bar - and no purple elsewhere
+        log = drawn()
+        local bars, other, lit = purple(log)
+        assert(#bars == 1 and other == 0 and not lit and math.abs(bars[1].x - (1051 + 23 / 60 * 283.2)) < 6
+            and math.abs(bars[1].w - 15 / 60 * 283.2) < 6,
+            "the stretch is a bar in the row of the game's data: " .. #bars .. " " .. other)
+        local label = text_drawn(log, "Hitbox on (game data)")
+        assert(label and label.y == 1045 and label.x == 801 and not text_drawn(log, "no data for this animation"), "the row has its name")
+        local title = title_of(log)
+        assert(title and title.y == 1021 and title.t:find("[game data]", 1, true), "the title is above the row: " .. tostring(title and title.t))
+        local green, red = 0, 0
+        for _, d in ipairs(log) do
+            if d.h and d.c & 0xFFFFFF == 0x40E060 then green = green + 1 end
+            if d.h and d.c & 0xFFFFFF == 0x3030FF then red = red + 1 end
+        end
+        assert(green >= 1 and red == 0, "when to start my move is green in the rows of my moves, as ever: " .. green .. " " .. red)
+        local now_line = nil
+        for _, d in ipairs(log) do
+            if d.h and d.c == 0xFFFFFFFF and d.w == 4 then now_line = d end
+        end
+        assert(now_line and now_line.y == 1040 and now_line.y + now_line.h > 1065 + 18, "the line of 'now' runs through the row as well")
         -- it comes: the cue check says where the cue came from
         tick(26)
+        -- (the hitboxes are on now: the row's name says so)
+        log = drawn()
+        bars, other, lit = purple(log)
+        assert(#bars == 1 and lit and other == 0 and text_drawn(log, "Hitbox ON (game data)") and bars[1].x < 1051
+            and bars[1].x + bars[1].w > 1051, "while the stretch is running the row is lit")
         local hits_before = c.hits
         touch()
         local last = c.log[#c.log]
@@ -2662,6 +2732,9 @@ do
         start(36, 870); tick(6)
         assert(#moves.view.hits == 0 and moves.stats.ruled_out > out_before,
             "the body cannot hit in an animation that never switches a hitbox on: " .. #moves.view.hits)
+        log = drawn()
+        assert(text_drawn(log, "Hitbox on (game data)") and #purple(log) == 0 and not text_drawn(log, "no data for this animation"),
+            "an animation that switches no hitbox on: the row is there, and empty")
         moves.use_table = false
         tick(1)
         assert(count(moves.view, "own") == 1, "without the table it is shown as before")
@@ -2678,6 +2751,16 @@ do
         end
         assert(count(v, "own") == 1 and count(v, "band") == 1 and #v.hits == 2 and math.abs((stands.at - clock) - 39 / 60) < 0.05,
             "a learned hit inside a stretch stands, one far outside it goes: " .. count(v, "own"))
+        -- an animation that has been seen: its stretch is in the row all the same, as thick, and the
+        -- learned hit is where it was, red across the rows of my moves
+        log = drawn()
+        bars, other = purple(log)
+        local reds = 0
+        for _, d in ipairs(log) do
+            if d.h and d.c & 0xFFFFFF == 0x3030FF and d.y == 1065 then reds = reds + 1 end
+        end
+        assert(#bars == 1 and other == 0 and math.abs(bars[1].x - (1051 + 34 / 60 * 283.2)) < 6 and reds == 1,
+            "a seen animation: the game's stretch in its row, the learned hit in mine: " .. #bars .. " " .. reds)
         -- the same move with another, shorter animation: the hit learned at 0.75 s lies after that
         -- animation has ended - what plays then is not known, the mark stands
         start(7, 100); tick(200)
@@ -2715,6 +2798,9 @@ do
         start(7, 100); tick(200)
         start(43, 890); tick(6)
         assert(count(moves.view, "own") == 1, "an animation of unknown length is not ruled on")
+        log = drawn()
+        assert(text_drawn(log, "Hitbox on (game data)") and text_drawn(log, "no data for this animation") and #purple(log) == 0,
+            "an animation the table knows nothing of: the row says so")
         -- A blend of animations stands for them: the stretches of both as one, from frame 60 to 80
         names[44] = "cEm0099ActCharge"
         start(7, 100); tick(200)
@@ -3436,7 +3522,7 @@ do
         "the hit table is not used unless asked for, and none is made")
     local real_checkbox, set = imgui.checkbox, true
     imgui.checkbox = function(label, v)
-        if label:find("^Experiment: hits I have not learned") and set ~= nil then return true, set end
+        if label:find("^Experiment: the game's own animation data") and set ~= nil then return true, set end
         return real_checkbox(label, v)
     end
     run(cb.ui)

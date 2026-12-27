@@ -47,6 +47,7 @@ local shells = require("practice_arena.shells")
 local M = {}
 
 local SPAN = 2.5          -- seconds shown on the timeline
+local TABLE_COLOR = 0xF0E040C0 -- purple: what the game's own animation data says (the row of its own)
 local TOL_FRAMES = 10     -- hits of one move closer than this are one hit point
 local TOL_SECONDS = 0.18
 local MAX_POINTS = 6
@@ -2749,6 +2750,10 @@ local function build_view(now)
     end
     local next_name, next_p, next_loose = add_chain(book_for(tr.enum), mv, elapsed, 0, 1, 1, hits, now, hl_next, nil, tr)
     local from_table = add_table_hits(tr, mv, hl, hits, now)
+    -- the row of the game's own data on the screen (see draw): what is known about the animation
+    -- that plays - "on": it switches attack hitboxes on; "none": it does not; "unknown"
+    local tab = (M.use_table and tr.mkey) and table_of(tr) or nil
+    local table_row = tab and ((tab.anims[tr.mkey] and "on") or (tab.len[tr.mkey] and "none") or "unknown") or nil
     table.sort(hits, function(a, b) return a.at < b.at end)
     M.view = {
         monster = tr.label, name = mv.name or ("move " .. tr.key), key = tr.key,
@@ -2757,6 +2762,7 @@ local function build_view(now)
             next_loose and ", when varies" or "") or nil,
         angry = tr.angry,
         from_table = from_table or nil,
+        table_row = table_row,
         lanes = build_lanes(),
     }
 end
@@ -3194,8 +3200,27 @@ function M.draw()
     if v.from_table then title = title .. "   [game data]" end
     local note = M.show_check and M.cue_note or nil
     if note and note.till <= now then note = nil end
-    draw.filled_rect(left - 8, y0 - 28, label_w + w + 16, bar_h + (note and 116 or 96), 0x90000000)
-    draw.text(title, left, y0 - 22, 0xFFFFFFFF)
+    -- A row of its own for what the game's animation data says, above the rows of my moves: from
+    -- when to when the animation that plays has the monster's attack hitboxes switched on.
+    local row_h = v.table_row and (lane_h + 4) or 0
+    draw.filled_rect(left - 8, y0 - 28 - row_h, label_w + w + 16, bar_h + row_h + (note and 116 or 96), 0x90000000)
+    draw.text(title, left, y0 - 22 - row_h, 0xFFFFFFFF)
+    if v.table_row then
+        local ry = y0 - row_h
+        local live = false
+        draw.filled_rect(x0, ry, w, lane_h, 0xC0202020)
+        for _, hit in ipairs(v.hits) do
+            if hit.tab then
+                local a = math.max(x0, line_x + (hit.at - now) * px_per_s)
+                local b = math.min(x0 + w, line_x + (hit.at - now + (hit.dur or 0)) * px_per_s)
+                if b > a then draw.filled_rect(a, ry + 2, math.max(3, b - a), lane_h - 4, TABLE_COLOR) end
+                if hit.at <= now and now <= hit.at + (hit.dur or 0) then live = true end
+            end
+        end
+        if live then draw.filled_rect(left - 4, ry, label_w, lane_h, TABLE_COLOR) end
+        draw.text(live and "Hitbox ON (game data)" or "Hitbox on (game data)", left, ry + 2, live and 0xFF000000 or 0xFFF0A0E0)
+        if v.table_row == "unknown" then draw.text("no data for this animation", x0 + 70, ry + 2, 0xFF909090) end
+    end
 
     local due, wait = false, nil
     for i, lane in ipairs(lanes) do
@@ -3236,26 +3261,20 @@ function M.draw()
                 draw.filled_rect(a, y0, b - a, 3, 0xE020C0FF)
                 draw.filled_rect(a, y0 + bar_h - 3, b - a, 3, 0xE020C0FF)
             end
-        elseif hit.band then
-            -- what the game's animation data says about an animation I know: when its hitboxes are
-            -- live, as a strip above the timeline - to be compared with what was learned
-            local a = math.max(x0, line_x + (hit.at - now) * px_per_s)
-            local b = math.min(x0 + w, line_x + (hit.at - now + (hit.dur or 0)) * px_per_s)
-            if b > a then draw.filled_rect(a, y0 - 7, b - a, 4, 0xE0E040C0) end
+        elseif hit.tab then
+            -- (what the game's animation data says has a row of its own, above)
         elseif hit.n >= 2 or M.show_single or hit.info then
             local hx = line_x + (hit.at - now) * px_per_s
             local hx2 = math.min(x0 + w, hx + math.max(3, (hit.dur or 0) * px_per_s))
             if hx < x0 then hx = x0 end
             if hx2 > hx then
-                -- solid: will reach me; faint: seen once, or a hitbox that does not come to where I stand.
-                -- Purple instead of red: not learned - the game's own animation data says so
+                -- solid: will reach me; faint: seen once, or a hitbox that does not come to where I stand
                 local solid = hit.n >= 2 and not hit.info
-                draw.filled_rect(hx, y0, hx2 - hx, bar_h, hit.tab and (solid and 0xD0E040C0 or 0x70E040C0)
-                    or (solid and 0xD03030FF or 0x703030FF))
+                draw.filled_rect(hx, y0, hx2 - hx, bar_h, solid and 0xD03030FF or 0x703030FF)
             end
         end
     end
-    draw.filled_rect(line_x - 2, y0 - 3, 4, bar_h + 6, 0xFFFFFFFF) -- "now"
+    draw.filled_rect(line_x - 2, y0 - 3 - row_h, 4, bar_h + 6 + row_h, 0xFFFFFFFF) -- "now"
 
     local ty = y0 + bar_h + 8
     if due then

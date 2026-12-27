@@ -977,7 +977,7 @@ local function draw_moves()
         cfg.move_hitbox == true)
     set_cfg("move_hitbox", changed, v)
     changed, v = imgui.checkbox(
-        "Experiment: hits I have not learned, from the game's own animation data (purple marks)",
+        "Experiment: the game's own animation data - a purple row: when the monster's attack hitboxes are on",
         cfg.move_table == true)
     set_cfg("move_table", changed, v)
     if cfg.move_table == true then imgui.text("Game data: " .. hit_table.status_text()) end
