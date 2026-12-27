@@ -3238,6 +3238,7 @@ do
     end
     world = { enum = "EM0088_00_0", here = true, throws = false, nothing = false, kid_error = false }
     local char = { get_MotionComponent = function()
+        if world.no_motion then return nil end
         return { call = function(_, sig, bank, id, out)
             assert(sig == "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)", "asked the way the type dump says")
             if world.throws then error("the game does not like this") end
@@ -3247,8 +3248,13 @@ do
             return true
         end }
     end }
+    -- (twin: another of its kind is listed after it, one that is being put away)
+    local leaving = { get_MotionComponent = function() return nil end }
     local function characters()
-        return world.here and { { char = char, id_name = world.enum, dead = false } } or {}
+        if not world.here then return {} end
+        local list = { { char = char, id_name = world.enum, dead = false } }
+        if world.twin then list[2] = { char = leaving, id_name = world.enum, dead = false } end
+        return list
     end
     local files_now = {}
     json.load_file = function(path) return deep_copy(files_now[path]) end
@@ -3365,6 +3371,46 @@ do
     assert(hit_table.job and hit_table.job.asked <= 16, "it is back: from the start")
     steps(400)
     assert(finished == "EM0066_00_0" and saved_tables["PracticeArena/hit_table_EM0066_00_0.json"].n == 3, "and finished")
+    -- The monster is put away while its table is being made (the arena swaps it for another of
+    -- its kind): no animation component any more. That is no failure: the work stops...
+    world.enum, finished, asked = "EM0067_00_0", nil, {}
+    steps(60 - frame % 60)
+    steps(5)
+    assert(hit_table.job and hit_table.job.asked == 80, "another monster: under way")
+    world.no_motion = true
+    steps(1)
+    assert(hit_table.job and hit_table.job.asked == 80 and hit_table.state["EM0067_00_0"] == "being made",
+        "it has no animation component any more: nothing is asked, nothing has failed")
+    steps(1)
+    assert(hit_table.job == nil and hit_table.state["EM0067_00_0"] == nil, "none of its kind can be asked: another time")
+    local objects_then = made_objects
+    steps(120)
+    assert(hit_table.job == nil and hit_table.state["EM0067_00_0"] == nil and made_objects == objects_then,
+        "while none of its kind can be asked no table is begun")
+    -- ...and is taken up when one of its kind can be asked, also while the one being put away is still listed
+    world.no_motion, world.twin = false, true
+    steps(60 - frame % 60)
+    steps(400)
+    assert(finished == "EM0067_00_0" and saved_tables["PracticeArena/hit_table_EM0067_00_0.json"].n == 3,
+        "one of its kind is there again: its table is made: " .. tostring(finished))
+    -- the one that is asked is put away, another of its kind is there: the work goes on with that one
+    world.enum, finished, asked, world.twin = "EM0068_00_0", nil, {}, false
+    steps(60 - frame % 60)
+    steps(5)
+    local real_get, real_characters = char.get_MotionComponent, characters
+    local other = { get_MotionComponent = real_get }
+    char.get_MotionComponent = function() return nil end
+    characters = function()
+        return { { char = char, id_name = world.enum, dead = false }, { char = other, id_name = world.enum, dead = false } }
+    end
+    steps(2)
+    assert(hit_table.job and hit_table.job.char == other and hit_table.job.asked == 96,
+        "with another of its kind, from where it had got to: " .. tostring(hit_table.job and hit_table.job.asked))
+    steps(400)
+    assert(finished == "EM0068_00_0" and saved_tables["PracticeArena/hit_table_EM0068_00_0.json"].listed == 9, "and finished")
+    for key, times in pairs(asked) do assert(times == 1, "every animation was asked for once: " .. key) end
+    char.get_MotionComponent, characters = real_get, real_characters
+    finished, asked = nil, {}
     -- a game that will not be asked: given up, not tried again
     world.enum, world.throws, finished = "EM0055_00_0", true, nil
     steps(60 - frame % 60)

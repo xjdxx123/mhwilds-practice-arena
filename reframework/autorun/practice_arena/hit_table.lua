@@ -457,9 +457,19 @@ local function read_animation(job, bank, id)
     end
 end
 
--- A few more animations of the job's monster. Returns true when the table is finished.
+-- The animation component of a monster, or nil when it has none: one that is being put away
+-- (the arena swaps a monster for another of its kind a few seconds after it has come) is still
+-- listed, and has none.
+local function motion_of(char)
+    local ok, motion = pcall(function() return char:get_MotionComponent() end)
+    return ok and motion or nil
+end
+
+-- A few more animations of the job's monster. Returns true when the table is finished, false
+-- when there is more to do, and nil when this monster cannot be asked any more.
 local function work(job, char)
-    local motion = char:get_MotionComponent()
+    local motion = motion_of(char)
+    if not motion then return nil end
     for _ = 1, M.PER_UPDATE do
         local bank = BANKS[job.bank]
         if bank == nil then return true end
@@ -489,7 +499,7 @@ function M.step(frame, characters)
         local ok, list = pcall(characters)
         for _, c in ipairs(ok and list or {}) do
             local enum = c.id_name
-            if c.char and not c.dead and type(enum) == "string" and not M.state[enum] then
+            if c.char and not c.dead and type(enum) == "string" and not M.state[enum] and motion_of(c.char) then
                 local saved = util.load_json("hit_table_" .. enum .. ".json")
                 if type(saved) == "table" and tonumber(saved.version) == M.VERSION then
                     M.state[enum] = "there"
@@ -508,12 +518,12 @@ function M.step(frame, characters)
         end
         return nil
     end
-    -- the monster the table is made of has to be there
+    -- the monster the table is made of has to be there: any one of its kind that can be asked
     if not job.char or frame % LOOK_EVERY == 0 then
         job.char = nil
         local ok, list = pcall(characters)
         for _, c in ipairs(ok and list or {}) do
-            if c.id_name == job.enum and c.char and not c.dead then job.char = c.char end
+            if c.id_name == job.enum and c.char and not c.dead and motion_of(c.char) then job.char = c.char end
         end
         if not job.char then
             M.job, M.state[job.enum] = nil, nil -- gone: another time
@@ -524,6 +534,10 @@ function M.step(frame, characters)
     if not ok then
         M.job, M.state[job.enum] = nil, "failed: " .. tostring(done)
         util.log("hit table: gave up on " .. job.enum .. " - " .. tostring(done))
+        return nil
+    end
+    if done == nil then -- it cannot be asked any more: with another of its kind, from the next update on
+        job.char = nil
         return nil
     end
     if not done then return nil end
