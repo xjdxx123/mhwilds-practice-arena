@@ -33,11 +33,25 @@
 -- What a range does not say: whether the hitbox comes to where the hunter
 -- stands, and what follows the animation. It is known when the animation
 -- starts, not before.
+--
+-- The table also says what cannot be (version 2): how long every animation
+-- is, and from which frame on an animation makes a projectile (a track of
+-- one of the classes in M.SHELLS). The monster's body can only hit inside
+-- one of the ranges of the animation that is playing - in an animation
+-- without one, a monster that lies on the ground or flinches, it cannot.
 local util = require("practice_arena.util")
 local M = {}
 
-M.VERSION = 1
+M.VERSION = 2
 M.ATTACK = "app.motion_track.AttackCollision_Em"
+M.SHELL = "app.motion_track.ShellCreate"
+-- The tracks that make a projectile (all the track classes named like a shell, 2026-12-26).
+M.SHELLS = { M.SHELL, "app.motion_track.Em0160_00MotionTrack.CallEnergyBulletShell",
+    "app.motion_track.Em0160_00MotionTrack.CallEnergyLightShell",
+    "app.motion_track.Em0164_50MotionTrack.CallEnergyBulletShell",
+    "app.motion_track.Em0164_50MotionTrack.CallEnergyLightShell",
+    "app.motion_track.Em0164_50MotionTrack.CallWingArmSweepShell",
+    "app.motion_track.Em0164_50MotionTrack.CallWingSlashShell" }
 M.PER_UPDATE = 16         -- animations asked for per game update while a table is being made
 M.state = {}              -- monster -> "there" / "made" / "failed: ..." (in this session)
 M.job = nil               -- the table that is being made: { enum, bank, id, ... }
@@ -51,90 +65,6 @@ local EMPTY, GAP, MAX_ID = 150, 300, 3000
 local MAX_TRACKS, MAX_KEYS = 64, 32
 local LOOK_EVERY = 60     -- game updates between two looks for a monster that has no table
 local NUMBER_TYPES = { U8 = true, U16 = true, U32 = true, S8 = true, S16 = true, S32 = true }
-
--- The keys of an attack track's _RequestSetID ({ f = frame, w = width, v = request set }) ->
--- its ranges { first frame, last frame, request set }, in an animation `length` frames long.
-local function ranges_of(keys, length)
-    local ranges, before = {}, nil
-    for _, k in ipairs(keys) do
-        if type(k.f) == "number" and type(k.w) == "number" then
-            -- a range is written as two keys: where it begins, with its width, and its last
-            -- frame, one frame wide
-            local closes = before ~= nil and k.w <= 1 and before.w > 1
-                and math.abs(k.f - (before.f + before.w - 1)) < 0.01 and k.v == before.v
-            if not closes then
-                -- (a range may be written longer than the animation is: it ends with it)
-                ranges[#ranges + 1] = { k.f, math.min(k.f + k.w, length), math.tointeger(tonumber(k.v) or -1) or -1 }
-            end
-            before = k
-        end
-    end
-    return ranges
-end
-
--- What the research probe listed -> { version, monster, n, anims = { ["bank:id"] = { { first, last, set }, ... } } },
--- or nil when the list is not there or was not finished.
-function M.convert(listed)
-    if type(listed) ~= "table" or listed.done ~= true or type(listed.motions) ~= "table" then return nil end
-    local anims, n = {}, 0
-    for _, m in ipairs(listed.motions) do
-        local tracks = type(m.keys) == "table" and m.keys[M.ATTACK] or nil
-        local sets = type(tracks) == "table" and tracks._RequestSetID or nil
-        if type(sets) == "table" and sets.valid == true and type(sets.keys) == "table"
-            and type(m.b) == "number" and type(m.m) == "number" then
-            local ranges = ranges_of(sets.keys, tonumber(m["end"]) or math.huge)
-            if #ranges > 0 then
-                anims[math.tointeger(m.b) .. ":" .. math.tointeger(m.m)] = ranges
-                n = n + 1
-            end
-        end
-    end
-    return { version = M.VERSION, monster = listed.monster, n = n, anims = anims }
-end
-
--- hit_table_<monster>.json as read from the file -> animation -> ranges, or nil when it is not one.
-function M.parse(saved)
-    if type(saved) ~= "table" or tonumber(saved.version) ~= M.VERSION or type(saved.anims) ~= "table" then return nil end
-    local out = {}
-    for key, ranges in pairs(saved.anims) do
-        if type(key) == "string" and type(ranges) == "table" then
-            local list = {}
-            for _, r in ipairs(ranges) do
-                local first, last = type(r) == "table" and tonumber(r[1]) or nil, type(r) == "table" and tonumber(r[2]) or nil
-                if first and last and last >= first then
-                    list[#list + 1] = { first, last, tonumber(r[3]) or -1 }
-                end
-            end
-            if #list > 0 then out[key] = list end
-        end
-    end
-    return out
-end
-
--- The table of a monster, or nil when there is none: hit_table_<monster>.json, made - once - from
--- the list the research probe wrote, when that is there. tap: the fight recorder's hook (every
--- file that is read here is told to it, so that a playback is given the same).
-function M.load(enum, tap)
-    local name = "hit_table_" .. enum .. ".json"
-    local saved = util.load_json(name)
-    if tap then tap.loaded(name, saved) end
-    if saved == nil then
-        local listed_name = "tracks_table_" .. enum .. ".json"
-        local listed = util.load_json(listed_name)
-        if tap then tap.loaded(listed_name, listed) end
-        saved = M.convert(listed)
-        if saved then
-            util.save_json(name, saved, true)
-            util.log(string.format("hit table: %s - %d animations with attack hitboxes, from the game's own data",
-                enum, saved.n))
-        end
-    end
-    return M.parse(saved)
-end
-
-------------------------------------------------------------------------
--- Making a table from the game
-------------------------------------------------------------------------
 
 -- How the engine hashes the name of a track or of a property: murmur3 (32 bit, seed 0xFFFFFFFF)
 -- of the name in UTF-16 (plain letters: every byte followed by a zero). Checked against the
@@ -160,6 +90,131 @@ local function hash_name(name)
     return h ~ (h >> 16)
 end
 M.hash_name = hash_name
+
+-- The keys of an attack track's _RequestSetID ({ f = frame, w = width, v = request set }) ->
+-- its ranges { first frame, last frame, request set }, in an animation `length` frames long.
+local function ranges_of(keys, length)
+    local ranges, before = {}, nil
+    for _, k in ipairs(keys) do
+        if type(k.f) == "number" and type(k.w) == "number" then
+            -- a range is written as two keys: where it begins, with its width, and its last
+            -- frame, one frame wide
+            local closes = before ~= nil and k.w <= 1 and before.w > 1
+                and math.abs(k.f - (before.f + before.w - 1)) < 0.01 and k.v == before.v
+            if not closes then
+                -- (a range may be written longer than the animation is: it ends with it)
+                ranges[#ranges + 1] = { k.f, math.min(k.f + k.w, length), math.tointeger(tonumber(k.v) or -1) or -1 }
+            end
+            before = k
+        end
+    end
+    return ranges
+end
+
+-- The hashes of the names of the tracks that make a projectile (hash -> true).
+local function shell_hashes()
+    local out = {}
+    for _, name in ipairs(M.SHELLS) do out[hash_name(name)] = true end
+    return out
+end
+
+-- The first frame of a list of keys ({ f = frame }), or 0 when there is none.
+local function first_frame(keys)
+    local first = nil
+    for _, k in ipairs(keys) do
+        if type(k.f) == "number" and (first == nil or k.f < first) then first = k.f end
+    end
+    return first or 0
+end
+
+-- What the research probe listed -> the table as it is written:
+--   anims  = { ["bank:id"] = { { first, last, set }, ... } }   the ranges of attack hitboxes
+--   shells = { ["bank:id"] = frame }                           from when on it makes a projectile
+--   len    = { ["bank:id"] = frames }                          how long the animation is
+-- or nil when the list is not there or was not finished.
+function M.convert(listed)
+    if type(listed) ~= "table" or listed.done ~= true or type(listed.motions) ~= "table" then return nil end
+    local anims, shells, len, n, listed_n = {}, {}, {}, 0, 0
+    local makes_shell = shell_hashes()
+    for _, m in ipairs(listed.motions) do
+        if type(m.b) == "number" and type(m.m) == "number" then
+            local key = math.tointeger(m.b) .. ":" .. math.tointeger(m.m)
+            local keys = type(m.keys) == "table" and m.keys or {}
+            local length = tonumber(m["end"])
+            listed_n = listed_n + 1
+            if length and length > 0 then len[key] = length end
+            local sets = type(keys[M.ATTACK]) == "table" and keys[M.ATTACK]._RequestSetID or nil
+            if type(sets) == "table" and sets.valid == true and type(sets.keys) == "table" then
+                local ranges = ranges_of(sets.keys, length or math.huge)
+                if #ranges > 0 then
+                    anims[key] = ranges
+                    n = n + 1
+                end
+            end
+            for _, h in ipairs(type(m.game) == "table" and m.game or {}) do
+                if makes_shell[h] then
+                    local made = type(keys[M.SHELL]) == "table" and keys[M.SHELL]._RequestSetID or nil
+                    shells[key] = (type(made) == "table" and made.valid == true and type(made.keys) == "table")
+                        and first_frame(made.keys) or 0
+                    break
+                end
+            end
+        end
+    end
+    return { version = M.VERSION, monster = listed.monster, n = n, listed = listed_n, anims = anims, shells = shells, len = len }
+end
+
+-- hit_table_<monster>.json as read from the file -> { anims, shells, len } (see convert), or nil
+-- when it is not a table of this version.
+function M.parse(saved)
+    if type(saved) ~= "table" or tonumber(saved.version) ~= M.VERSION or type(saved.anims) ~= "table" then return nil end
+    local out = { anims = {}, shells = {}, len = {} }
+    for key, ranges in pairs(saved.anims) do
+        if type(key) == "string" and type(ranges) == "table" then
+            local list = {}
+            for _, r in ipairs(ranges) do
+                local first, last = type(r) == "table" and tonumber(r[1]) or nil, type(r) == "table" and tonumber(r[2]) or nil
+                if first and last and last >= first then
+                    list[#list + 1] = { first, last, tonumber(r[3]) or -1 }
+                end
+            end
+            if #list > 0 then out.anims[key] = list end
+        end
+    end
+    for _, name in ipairs({ "shells", "len" }) do
+        for key, v in pairs(type(saved[name]) == "table" and saved[name] or {}) do
+            if type(key) == "string" and tonumber(v) then out[name][key] = tonumber(v) end
+        end
+    end
+    return out
+end
+
+-- The table of a monster, or nil when there is none: hit_table_<monster>.json, made - once - from
+-- the list the research probe wrote, when that is there. tap: the fight recorder's hook (every
+-- file that is read here is told to it, so that a playback is given the same).
+function M.load(enum, tap)
+    local name = "hit_table_" .. enum .. ".json"
+    local saved = util.load_json(name)
+    if tap then tap.loaded(name, saved) end
+    local tab = M.parse(saved)
+    if not tab then -- none, or one of an older kind
+        local listed_name = "tracks_table_" .. enum .. ".json"
+        local listed = util.load_json(listed_name)
+        if tap then tap.loaded(listed_name, listed) end
+        local made = M.convert(listed)
+        if made then
+            util.save_json(name, made, true)
+            util.log(string.format("hit table: %s - %d animations with attack hitboxes, from the game's own data",
+                enum, made.n))
+            tab = M.parse(made)
+        end
+    end
+    return tab
+end
+
+------------------------------------------------------------------------
+-- Making a table from the game
+------------------------------------------------------------------------
 
 local function number_of(v)
     if type(v) == "number" then return v end
@@ -210,35 +265,50 @@ local function new_job(enum)
     if type(game) ~= "number" then error("no sequence category 'Game'") end
     local _, types = enum_of("via.timeline.PropertyType")
     return { enum = enum, bank = 1, id = 0, miss = 0, found = false, asked = 0, listed = 0, anims = {}, n = 0,
+        shells = {}, len = {}, makes_shell = shell_hashes(), create = hash_name(M.SHELL),
         info = new_object("via.motion.MotionInfo"), keys = new_object("via.timeline.ClipKeyDataSet"),
         game = math.tointeger(game), types = types, track = hash_name(M.ATTACK), prop = hash_name("_RequestSetID") }
 end
 
--- One animation that is there: has it an attack track, and from where to where does it switch
--- which request set on?
-local function read_animation(job, bank, id)
-    local info = job.info
-    local n = number_of(info:call("getTracksCount", job.game)) or 0
-    local has = false
-    for i = 0, math.min(n, MAX_TRACKS) - 1 do
-        if number_of(info:call("getTracksNameHash", job.game, i)) == job.track then
-            has = true
-            break
-        end
-    end
-    if not has then return end
-    if info:call("getSequencePropertyKeyTblByNameHash", job.track, job.prop, job.keys) ~= true then return end
+-- The keys of the request set of a track of the animation in job.info, by the track's name hash:
+-- { f, w, v } each, or nil when the game has none that are numbers.
+local function request_keys(job, track)
+    if job.info:call("getSequencePropertyKeyTblByNameHash", track, job.prop, job.keys) ~= true then return nil end
     local set = job.keys
-    if set:call("get_IsValid") ~= true then return end
-    if not NUMBER_TYPES[job.types[number_of(set:call("get_PropertyType"))] or "?"] then return end
+    if set:call("get_IsValid") ~= true then return nil end
+    if not NUMBER_TYPES[job.types[number_of(set:call("get_PropertyType"))] or "?"] then return nil end
     local keys = {}
     for i = 0, math.min(number_of(set:call("get_KeyCount")) or 0, MAX_KEYS) - 1 do
         keys[#keys + 1] = { f = number_of(set:call("getFrame", i)), w = number_of(set:call("getWidth", i)),
             v = number_of(set:call("getUIntValue", i)) }
     end
-    local ranges = ranges_of(keys, number_of(info:call("get_MotionEndFrame")) or math.huge)
+    return keys
+end
+
+-- One animation that is there: how long it is, from where to where it switches which request
+-- set of attack hitboxes on, and from when on it makes a projectile.
+local function read_animation(job, bank, id)
+    local info, key = job.info, bank .. ":" .. id
+    local length = number_of(info:call("get_MotionEndFrame"))
+    if length and length > 0 then job.len[key] = length end
+    local n = number_of(info:call("getTracksCount", job.game)) or 0
+    local attack, shell, create = false, false, false
+    for i = 0, math.min(n, MAX_TRACKS) - 1 do
+        local h = number_of(info:call("getTracksNameHash", job.game, i))
+        if h == job.track then attack = true end
+        if h and job.makes_shell[h] then shell = true end
+        if h == job.create then create = true end
+    end
+    if shell then
+        local keys = create and request_keys(job, job.create) or nil
+        job.shells[key] = keys and first_frame(keys) or 0
+    end
+    if not attack then return end
+    local keys = request_keys(job, job.track)
+    if not keys then return end
+    local ranges = ranges_of(keys, length or math.huge)
     if #ranges > 0 then
-        job.anims[bank .. ":" .. id] = ranges
+        job.anims[key] = ranges
         job.n = job.n + 1
     end
 end
@@ -276,7 +346,8 @@ function M.step(frame, characters)
         for _, c in ipairs(ok and list or {}) do
             local enum = c.id_name
             if c.char and not c.dead and type(enum) == "string" and not M.state[enum] then
-                if util.load_json("hit_table_" .. enum .. ".json") ~= nil then
+                local saved = util.load_json("hit_table_" .. enum .. ".json")
+                if type(saved) == "table" and tonumber(saved.version) == M.VERSION then
                     M.state[enum] = "there"
                 else
                     local okj, made = pcall(new_job, enum)
@@ -320,7 +391,8 @@ function M.step(frame, characters)
     end
     M.state[job.enum] = "made"
     util.save_json("hit_table_" .. job.enum .. ".json",
-        { version = M.VERSION, monster = job.enum, n = job.n, anims = job.anims, listed = job.listed }, true)
+        { version = M.VERSION, monster = job.enum, n = job.n, listed = job.listed, anims = job.anims,
+            shells = job.shells, len = job.len }, true)
     util.log(string.format("hit table: %s - %d animations with attack hitboxes of %d, from the game's own data",
         job.enum, job.n, job.listed))
     return job.enum

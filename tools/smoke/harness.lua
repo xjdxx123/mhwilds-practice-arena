@@ -2494,9 +2494,14 @@ do
         local real_load2 = json.load_file
         local TABLE = "PracticeArena/hit_table_EM0099_00_0.json"
         local table_reads = 0
-        local the_table = { version = 1, monster = "EM0099_00_0", n = 5, anims = {
+        -- (how long an animation is - which is what lets the table rule a mark out - is given only
+        -- for the animations of the tests of that, further down)
+        local the_table = { version = 2, monster = "EM0099_00_0", n = 7, listed = 12, anims = {
             ["1:800"] = { { 30, 45, 4 } }, ["1:821"] = { { 43, 44, 2 } }, ["1:831"] = { { 0, 20, 2 } },
-            ["1:840"] = { { 30, 45, 4 } }, ["1:850"] = { { 20, 40, 6 } } } }
+            ["1:840"] = { { 30, 45, 4 } }, ["1:850"] = { { 20, 40, 6 } }, ["1:880"] = { { 40, 50, 3 } },
+            ["1:881"] = { { 5, 10, 3 } } },
+            shells = { ["1:860"] = 10 },
+            len = { ["1:860"] = 90, ["1:870"] = 200, ["1:880"] = 100, ["1:881"] = 20 } }
         json.load_file = function(path)
             if path == TABLE then
                 table_reads = table_reads + 1
@@ -2619,7 +2624,7 @@ do
         for _ = 1, 120 do
             tick(1)
             for _, line in ipairs(moves.summary) do
-                if line == "Game data: 5 animations of Monster 99 are known to switch attack hitboxes on" then said = true end
+                if line == "Game data: 7 animations of Monster 99 are known to switch attack hitboxes on" then said = true end
             end
         end
         assert(said and table_reads == 1, "the menu says what the table holds; it is read once: " .. table_reads)
@@ -2627,6 +2632,88 @@ do
         start(7, 100); tick(5)
         start(34, 840); tick(6)
         assert(#moves.view.hits == 0, "switched off again: nothing")
+
+        -- What the table rules out. The monster's body hits only inside a stretch of the animation
+        -- that is playing; a projectile that hits was made before it hit.
+        moves.use_table = true
+        names[36], names[37], names[38], names[39] = "cEm0099ActLie", "cEm0099ActFling", "cEm0099ActBlast", "cEm0099ActLoad"
+        local nobody = { __addr = 700997, get_address = function(self) return self.__addr end }
+        local function struck_by(col)                 -- sweep_ball: the monster's own body; nobody: a projectile
+            local hit = hit_from(em_obj)
+            local base = hit.call
+            hit.call = function(self, n)
+                if n == "get_AttackCollidable" then return col end
+                return base(self, n)
+            end
+            h_touch.pre({ 0, hunter, hit }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit })
+            tick(1)
+        end
+        -- an animation without any stretch (the monster lies on the ground): a hit of its body that
+        -- was learned there cannot be
+        start(7, 100); tick(200)
+        start(36, 870); tick(30); struck_by(sweep_ball)
+        local lie = moves.books["EM0099_00_0"].moves["2/36"].pts[1]
+        assert(lie.src == "body" and lie.mkey == "1:870", "a hit of the body, learned: " .. tostring(lie.src))
+        local out_before = moves.stats.ruled_out or 0
+        start(7, 100); tick(200)
+        start(36, 870); tick(6)
+        assert(#moves.view.hits == 0 and moves.stats.ruled_out > out_before,
+            "the body cannot hit in an animation that never switches a hitbox on: " .. #moves.view.hits)
+        moves.use_table = false
+        tick(1)
+        assert(count(moves.view, "own") == 1, "without the table it is shown as before")
+        moves.use_table = true
+        -- an animation with a stretch from frame 40 to 50: a hit at 45 stands, one at 81 cannot be
+        start(7, 100); tick(200)
+        start(37, 880); tick(45); struck_by(sweep_ball); tick(35); struck_by(sweep_ball)
+        start(7, 100); tick(200)
+        start(37, 880); tick(6)
+        v = moves.view
+        local stands = nil
+        for _, h in ipairs(v.hits) do
+            if not h.tab then stands = h end
+        end
+        assert(count(v, "own") == 1 and count(v, "band") == 1 and #v.hits == 2 and math.abs((stands.at - clock) - 39 / 60) < 0.05,
+            "a learned hit inside a stretch stands, one far outside it goes: " .. count(v, "own"))
+        -- the same move with another, shorter animation: the hit learned at 0.75 s lies after that
+        -- animation has ended - what plays then is not known, the mark stands
+        start(7, 100); tick(200)
+        start(37, 881); tick(6)
+        assert(count(moves.view, "own") >= 1, "a moment after the playing animation is not ruled on")
+        -- a projectile hit learned in a move that makes none, after a move that makes none: chance
+        start(7, 100); tick(200)
+        start(38, 870); tick(30); struck_by(nobody)
+        local blast = moves.books["EM0099_00_0"].moves["2/38"].pts[1]
+        assert(blast.src == "shell", "a hit by a projectile, learned: " .. tostring(blast.src))
+        start(7, 100); tick(200)
+        start(38, 870); tick(6)
+        assert(#moves.view.hits == 0, "no animation of this move or of the one before makes a projectile: " .. #moves.view.hits)
+        -- the move before made one: it may be that one
+        start(7, 100); tick(200)
+        start(39, 860); tick(30)
+        start(38, 870); tick(6)
+        assert(count(moves.view, "own") == 1, "the move before made a projectile: the hit stands")
+        -- a hit from before body and projectile were told apart is left alone
+        blast.src = nil
+        start(7, 100); tick(200)
+        start(38, 870); tick(6)
+        assert(count(moves.view, "own") == 1, "a hit nobody knows the kind of is not ruled on")
+        blast.src = "shell"
+        -- two moves back does not count: what was made then has long landed
+        start(7, 100); tick(200)
+        start(39, 860); tick(30)
+        start(7, 100); tick(30)
+        start(38, 870); tick(6)
+        assert(#moves.view.hits == 0, "a projectile made two moves ago is not this hit")
+        -- an animation the table has no length for (a blend): nothing is ruled on
+        names[43] = "cEm0099ActBlend"
+        start(7, 100); tick(200)
+        start(43, 890); tick(30); struck_by(sweep_ball)
+        start(7, 100); tick(200)
+        start(43, 890); tick(6)
+        assert(count(moves.view, "own") == 1, "an animation of unknown length is not ruled on")
+        moves.use_table = false
 
         -- A recorded fight with the table: the recorder writes down that it is used and keeps the
         -- table with the recording (the playback outside the game must come to the same numbers).
@@ -2934,12 +3021,21 @@ do
         { b = 2, m = 30, name = "odd", ["end"] = 50.0, keys = { [A] = { _RequestSetID = false } } },
         { b = 2, m = 31, name = "odd2", ["end"] = 50.0,
             keys = { [A] = { _RequestSetID = { valid = false, keys = { { f = 1, w = 5, v = 2 } } } } } },
-        -- another track only
-        { b = 2, m = 32, name = "shot", ["end"] = 50.0, keys = { ["app.motion_track.ShellCreate"] = { _RequestSetID = keys({ { 5, 1, 0 } }) } } },
+        -- makes a projectile, from frame 5 on (and at 20); one that makes one with a track of its own kind
+        { b = 2, m = 32, name = "shot", ["end"] = 50.0, game = { 111, hit_table.hash_name("app.motion_track.ShellCreate") },
+            keys = { ["app.motion_track.ShellCreate"] = { _RequestSetID = keys({ { 5, 1, 0 }, { 20, 1, 0 } }) } } },
+        { b = 2, m = 33, name = "wing", ["end"] = 70.0,
+            game = { hit_table.hash_name("app.motion_track.Em0164_50MotionTrack.CallWingSlashShell") } },
+        -- a blend of animations has no length
+        { b = 50, m = 7, name = "tree", ["end"] = -1.0 },
     } }
     local made = hit_table.convert(listed)
-    assert(made and made.version == 1 and made.monster == "EM0077_00_0" and made.n == 3,
+    assert(made and made.version == 2 and made.monster == "EM0077_00_0" and made.n == 3 and made.listed == 9,
         "three animations with attack hitboxes: " .. tostring(made and made.n))
+    assert(made.shells["2:32"] == 5 and made.shells["2:33"] == 0 and made.shells["2:24"] == nil,
+        "from which frame on an animation makes a projectile")
+    assert(made.len["2:24"] == 31 and made.len["4:1"] == 292 and made.len["50:7"] == nil,
+        "how long every animation is - a blend has no length")
     local bite, spin, glide = made.anims["2:24"], made.anims["2:187"], made.anims["2:27"]
     assert(#bite == 1 and bite[1][1] == 16 and bite[1][2] == 31 and bite[1][3] == 0,
         "a range: its first frame, its last, the request set - the key of its last frame is no range of its own")
@@ -2953,11 +3049,15 @@ do
     assert(hit_table.convert(listed) == nil and hit_table.convert(nil) == nil, "a list that was not finished makes no table")
     listed.done = true
     -- read back: what is broken is left out
-    local parsed = hit_table.parse({ version = 1, anims = { ["2:24"] = { { 16, 31, 0 } }, ["2:9"] = { { 5, 2, 1 }, "x", { 7 } },
-        ["2:10"] = { { 3, 8 } } } })
-    assert(parsed["2:24"][1][2] == 31 and parsed["2:9"] == nil and parsed["2:10"][1][3] == -1,
+    local parsed = hit_table.parse({ version = 2, anims = { ["2:24"] = { { 16, 31, 0 } }, ["2:9"] = { { 5, 2, 1 }, "x", { 7 } },
+        ["2:10"] = { { 3, 8 } } }, shells = { ["2:32"] = 5, ["2:40"] = "x" }, len = { ["2:24"] = 31 } })
+    assert(parsed.anims["2:24"][1][2] == 31 and parsed.anims["2:9"] == nil and parsed.anims["2:10"][1][3] == -1,
         "a table is read back; a range that ends before it begins is left out")
-    assert(hit_table.parse({ version = 2, anims = {} }) == nil and hit_table.parse("x") == nil, "another version is no table")
+    assert(parsed.shells["2:32"] == 5 and parsed.shells["2:40"] == nil and parsed.len["2:24"] == 31,
+        "with what makes a projectile and how long the animations are")
+    local bare = hit_table.parse({ version = 2, anims = {} })
+    assert(bare and next(bare.shells) == nil and next(bare.len) == nil, "a table without those parts is a table")
+    assert(hit_table.parse({ version = 1, anims = {} }) == nil and hit_table.parse("x") == nil, "an older version is no table")
     -- the file of a monster: read; or made, once, from the probe's list
     local real_load, files, read = json.load_file, {}, {}
     json.load_file = function(path)
@@ -2972,14 +3072,21 @@ do
     files["PracticeArena/tracks_table_EM0077_00_0.json"] = listed
     local got = hit_table.load("EM0077_00_0", nil)
     local written = saved_tables["PracticeArena/hit_table_EM0077_00_0.json"]
-    assert(got and got["2:187"][2][1] == 168 and written and written.n == 3 and written.anims["2:24"][1][2] == 31,
-        "made from the probe's list, and written down")
+    assert(got and got.anims["2:187"][2][1] == 168 and got.shells["2:32"] == 5 and written and written.n == 3
+        and written.anims["2:24"][1][2] == 31, "made from the probe's list, and written down")
     files["PracticeArena/hit_table_EM0077_00_0.json"] = written
     files["PracticeArena/tracks_table_EM0077_00_0.json"] = nil
     read, told = {}, {}
     got = hit_table.load("EM0077_00_0", tap)
-    assert(got and got["2:27"][1][2] == 42 and #read == 1 and #told == 1 and told[1] == "hit_table_EM0077_00_0.json",
+    assert(got and got.anims["2:27"][1][2] == 42 and #read == 1 and #told == 1 and told[1] == "hit_table_EM0077_00_0.json",
         "next time the table itself is read, and nothing else")
+    -- a table of the older kind is made anew from the list
+    files["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 1, anims = { ["2:24"] = { { 16, 31, 0 } } } }
+    files["PracticeArena/tracks_table_EM0077_00_0.json"] = listed
+    saved_tables["PracticeArena/hit_table_EM0077_00_0.json"] = nil
+    got = hit_table.load("EM0077_00_0", nil)
+    assert(got and got.len["2:24"] == 31 and saved_tables["PracticeArena/hit_table_EM0077_00_0.json"].version == 2,
+        "a table of the older kind is made anew")
     saved_tables["PracticeArena/hit_table_EM0077_00_0.json"] = nil
 
     -- Making a table from the game (hit_table.step): a large monster that has no table gets one,
@@ -3004,13 +3111,15 @@ do
     }
     sdk.find_type_definition = function(name) return enums[name] or real_find(name) end
     -- the animations of this monster: bank 2 has number 24 (an attack), 187 (two ranges), 300 (no
-    -- attack track), 301 (an attack track whose keys are flags, not numbers) and 302 (one whose
-    -- keys the game says are not valid); bank 9 has number 5, whose range is written longer than
-    -- the animation is
+    -- attack track; it makes a projectile, from frame 12 on), 301 (an attack track whose keys are
+    -- flags, not numbers), 302 (one whose keys the game says are not valid) and 303 (it makes a
+    -- projectile with a track of a monster's own kind); bank 9 has number 5, whose range is written
+    -- longer than the animation is
     local ANIMS = {
         ["2:24"] = { length = 31, keys = { { 16, 16, 0 }, { 31, 1, 0 } } },
         ["2:187"] = { length = 360, keys = { { 94, 31, 3 }, { 124, 1, 3 }, { 168, 58, 15 }, { 225, 1, 15 } } },
-        ["2:300"] = { length = 50 },
+        ["2:300"] = { length = 50, shell = { { 12, 1, 0 }, { 30, 1, 0 } } },
+        ["2:303"] = { length = 60, other_shell = true },
         ["2:301"] = { length = 50, keys = { { 5, 9, 1 } }, ptype = 1 },
         ["2:302"] = { length = 50, keys = { { 5, 9, 1 } }, invalid = true },
         ["9:5"] = { length = 42, keys = { { 0, 61, 7 }, { 60, 1, 7 } } },
@@ -3039,10 +3148,22 @@ do
                 assert(a == 1, "the tracks of the Game category")
                 return 2
             end
-            if n == "getTracksNameHash" then return (b == 1 and anim.keys) and hit_table.hash_name(A) or 111 end
+            if n == "getTracksNameHash" then
+                if b == 1 and anim.keys then return hit_table.hash_name(A) end
+                if b == 0 and anim.shell then return hit_table.hash_name("app.motion_track.ShellCreate") end
+                if b == 0 and anim.other_shell then
+                    return hit_table.hash_name("app.motion_track.Em0164_50MotionTrack.CallWingSlashShell")
+                end
+                return 111
+            end
             if n == "getSequencePropertyKeyTblByNameHash" then
-                assert(a == hit_table.hash_name(A) and b == hit_table.hash_name("_RequestSetID") and c.keys,
-                    "the keys of the request set of the attack track")
+                assert(b == hit_table.hash_name("_RequestSetID") and c.keys, "the keys of the request set")
+                if a == hit_table.hash_name("app.motion_track.ShellCreate") then
+                    assert(anim.shell, "asked only of an animation that has that track")
+                    c.valid, c.ptype, c.keys = true, 9, anim.shell
+                    return true
+                end
+                assert(a == hit_table.hash_name(A) and anim.keys, "of the attack track, where there is one")
                 c.valid, c.ptype, c.keys = not anim.invalid, anim.ptype or 9, anim.keys
                 return true
             end
@@ -3101,25 +3222,36 @@ do
     local file = saved_tables["PracticeArena/hit_table_EM0088_00_0.json"]
     assert(finished == "EM0088_00_0" and hit_table.job == nil and hit_table.state["EM0088_00_0"] == "made" and file,
         "the table is finished, and the caller is told: " .. tostring(finished))
-    assert(file.version == 1 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 6,
-        "three of its six animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
+    assert(file.version == 2 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 7,
+        "three of its seven animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
     assert(#file.anims["2:24"] == 1 and file.anims["2:24"][1][1] == 16 and file.anims["2:24"][1][2] == 31
         and file.anims["2:24"][1][3] == 0 and #file.anims["2:187"] == 2 and file.anims["2:187"][2][1] == 168
         and file.anims["2:187"][2][3] == 15 and file.anims["9:5"][1][2] == 42 and file.anims["2:300"] == nil
         and file.anims["2:301"] == nil and file.anims["2:302"] == nil,
         "its ranges, as the table made from the probe's list has them")
-    assert(hit_table.parse(file)["2:187"][1][2] == 125, "and it reads as a table")
+    assert(file.shells["2:300"] == 12 and file.shells["2:303"] == 0 and file.shells["2:24"] == nil
+        and file.len["2:300"] == 50 and file.len["9:5"] == 42,
+        "from when on an animation makes a projectile, and how long each is")
+    assert(hit_table.parse(file).anims["2:187"][1][2] == 125, "and it reads as a table")
     for key, times in pairs(asked) do assert(times == 1, "every animation is asked for once: " .. key) end
-    assert(asked["0:149"] and not asked["0:150"] and asked["2:602"] and not asked["2:603"] and asked["9:305"]
+    assert(asked["0:149"] and not asked["0:150"] and asked["2:603"] and not asked["2:604"] and asked["9:305"]
         and not asked["9:306"] and asked["51:149"] and not asked["52:0"],
         "an empty bank is left after 150 numbers, a bank after 300 numbers in a row with nothing")
     check_json(file, "hit_table.json")
     assert(hit_table.status_text() == "1 table(s) made in this session", hit_table.status_text())
     -- a monster that has a table is left alone
-    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 1, anims = {} }
+    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 2, anims = {} }
     world.enum, finished, asked = "EM0077_00_0", nil, {}
     steps(120)
     assert(hit_table.state["EM0077_00_0"] == "there" and hit_table.job == nil and next(asked) == nil, "it has one: nothing is asked")
+    -- one that has a table of the older kind gets a new one
+    files_now["PracticeArena/hit_table_EM0078_00_0.json"] = { version = 1, anims = {} }
+    world.enum = "EM0078_00_0"
+    steps(60 - frame % 60)
+    assert(hit_table.job and hit_table.job.enum == "EM0078_00_0", "a table of the older kind is made anew")
+    steps(400)
+    assert(finished == "EM0078_00_0", "and finished")
+    finished, asked = nil, {}
     -- the monster goes away while its table is being made: another time, from the start
     world.enum = "EM0066_00_0"
     steps(60 - frame % 60)

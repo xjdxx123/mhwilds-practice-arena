@@ -105,6 +105,7 @@ local DOWN_TIME = 2.5     -- after a hit that hurt, attacks pass through me for 
 local RESULT_SUCCESS, RESULT_PASS = 0, 2 -- app.Hit.RESULT
 local ASSUMED_WINDOW = 0.25 -- length of a protection whose end is not known yet
 local TABLE_JOIN = 0.25   -- a mark this close (s) to a stretch of the hit table is a mark for that stretch
+local TABLE_TOL = 8       -- frames around a stretch of the hit table in which a hit of the body is still that stretch's
 local TELE_PLACE = 0.25   -- a hitbox that appears this close (m) to a shell without one was announced by it ...
 local TELE_AGE = 3.0      -- ... if that shell appeared no longer ago than this (s)
 local TELE_GONE = 0.15    -- a shell not heard from for this long (s) is gone
@@ -1142,6 +1143,7 @@ local function begin_action(tr, key, cat, idx, now)
     book.dirty = true
     tr.key, tr.move, tr.t0 = key, mv, now
     tr.bumped, tr.checked = {}, {}
+    tr.prev_shells, tr.run_shells = tr.run_shells, nil -- (see ruled_out)
     M.stats.starts = M.stats.starts + 1
 end
 
@@ -1994,6 +1996,54 @@ function M.lane_state(lane, hits, now)
     return active, wait
 end
 
+-- The table of when this monster's animations can hit (hit_table.lua), or nil. Read once per
+-- monster, when it is first asked for.
+local function table_of(tr)
+    local book = book_for(tr.enum)
+    if book.table == nil then
+        local ok, got = pcall(hit_table.load, tr.enum, M.tap)
+        if not ok then warn_once("table", "cannot read the hit table: " .. tostring(got)) end
+        book.table = ok and got or false
+    end
+    return book.table or nil
+end
+
+-- Has the reader itself seen what this animation of the move does: hitboxes recorded in it, or
+-- a hit of the monster's body taken in it?
+local function animation_known(mv, mkey)
+    for _, hb in ipairs(mv.hbs or NONE) do
+        if hb.keys[mkey] then return true end
+    end
+    for _, p in ipairs(mv.pts) do
+        if p.mkey == mkey and p.src ~= "shell" then return true end
+    end
+    return false
+end
+
+-- What the game's own data says cannot be (hit_table.lua), for a mark `h` of the move that is
+-- running on track `tr`. The monster's body hits only inside one of the stretches of the
+-- animation that is playing: a mark of the body for a moment of this animation that is in none
+-- of them is ruled out - in an animation without any, a monster that lies on the ground or
+-- flinches, every one. A projectile that hits was made before it hit: a mark of a projectile for
+-- a moment of this animation is ruled out when neither this run of the move nor the move before
+-- it has had an animation that makes one. Nothing is said about a moment after the playing
+-- animation (what follows is not known), or in an animation whose length is not known (a blend).
+local function ruled_out(tr, tab, h, now)
+    local len = tab.len[tr.mkey]
+    if not len or h.any then return false end
+    local frame = tr.frame + (h.at - now) * tr.rate -- the frame of the playing animation at that moment
+    if frame > len then return false end
+    if h.shell then
+        if tr.run_shells or tr.prev_shells then return false end
+        local first = tab.shells[tr.mkey]
+        return not (first and first <= frame + TABLE_TOL)
+    end
+    for _, r in ipairs(tab.anims[tr.mkey] or NONE) do
+        if frame <= r[2] + TABLE_TOL and frame + (h.dur or 0) * tr.rate >= r[1] - TABLE_TOL then return false end
+    end
+    return true
+end
+
 -- The kinds of shell with a hitbox that some shell without one announces (kind -> true;
 -- see watch_shells).
 local function told_kinds(book)
@@ -2385,8 +2435,9 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
                     eta = start_in + p.t - elapsed
                 end
                 if eta > -0.3 - (p.dur or 0) and eta < 10 then
+                    -- (any: a hit from before the body's hits and the projectiles' were told apart)
                     hits[#hits + 1] = { at = now + eta, n = math.min(p.n, weight), dur = p.dur, chained = chained,
-                        info = (far and body) or nil, shell = (not body) or nil, id = p }
+                        info = (far and body) or nil, shell = (not body) or nil, id = p, any = (p.src == nil) or nil }
                 end
             end
         end
@@ -2394,6 +2445,17 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
     for i = first_new, #hits do
         local h = hits[i]
         h.mv, h.loose = mv, loose
+    end
+    -- the running move, against the game's own data: what cannot be goes
+    local tab = (tr and M.use_table and tr.mkey and tr.frame) and table_of(tr) or nil
+    if tab then
+        if tab.shells[tr.mkey] then tr.run_shells = true end
+        for i = #hits, first_new, -1 do
+            if ruled_out(tr, tab, hits[i], now) then
+                table.remove(hits, i)
+                M.stats.ruled_out = (M.stats.ruled_out or 0) + 1
+            end
+        end
     end
 end
 
@@ -2606,30 +2668,6 @@ local function announced(tr, now)
     return out or NONE
 end
 
--- The table of when this monster's animations can hit (hit_table.lua), or nil. Read once per
--- monster, when it is first asked for.
-local function table_of(tr)
-    local book = book_for(tr.enum)
-    if book.table == nil then
-        local ok, got = pcall(hit_table.load, tr.enum, M.tap)
-        if not ok then warn_once("table", "cannot read the hit table: " .. tostring(got)) end
-        book.table = ok and got or false
-    end
-    return book.table or nil
-end
-
--- Has the reader itself seen what this animation of the move does: hitboxes recorded in it, or
--- a hit of the monster's body taken in it?
-local function animation_known(mv, mkey)
-    for _, hb in ipairs(mv.hbs or NONE) do
-        if hb.keys[mkey] then return true end
-    end
-    for _, p in ipairs(mv.pts) do
-        if p.mkey == mkey and p.src ~= "shell" then return true end
-    end
-    return false
-end
-
 -- The table of monster `enum` has just been made (hit_table.step): it is read again when it is
 -- next needed.
 function M.table_ready(enum)
@@ -2650,7 +2688,7 @@ end
 local function add_table_hits(tr, mv, hl, hits, now)
     if not M.use_table or not tr.mkey or not tr.frame then return false end
     local tab = table_of(tr)
-    local ranges = tab and tab[tr.mkey]
+    local ranges = tab and tab.anims[tr.mkey]
     if not ranges then return false end
     local seen = animation_known(mv, tr.mkey)
     local known, added = #hits, false
@@ -3007,7 +3045,7 @@ local function build_summary()
     end
     if M.use_table and tr then
         local tab, n = table_of(tr), 0
-        for _ in pairs(tab or NONE) do n = n + 1 end
+        for _ in pairs(tab and tab.anims or NONE) do n = n + 1 end
         out[#out + 1] = tab and string.format("Game data: %d animations of %s are known to switch attack hitboxes on", n, tr.label)
             or string.format("Game data: nothing for %s yet (the research probe lists a monster's animations)", tr.label)
     end
