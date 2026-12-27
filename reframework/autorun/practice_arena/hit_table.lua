@@ -39,10 +39,25 @@
 -- one of the classes in M.SHELLS). The monster's body can only hit inside
 -- one of the ranges of the animation that is playing - in an animation
 -- without one, a monster that lies on the ground or flinches, it cannot.
+--
+-- Blends (version 3). What a monster plays is often not one animation but a
+-- blend of two to four ("em0156_tree_170", bank 50): a tackle to the left,
+-- straight on and to the right, mixed by where the hunter stands. A blend has
+-- no tracks and no length of its own, and so had nothing in the table - on
+-- Lagiacrus a fifth of the time its attack hitboxes were live (its tackles
+-- and its tail cleave, 2026-12-26). MotionInfo names the animations a blend
+-- is made of (get_ChildMotionCount, getChildMotionBankID, getChildMotionID):
+-- the table lists them (trees), and when it is read a blend stands for them -
+-- every range of theirs, the first projectile any of them makes, and the
+-- length of the shortest. (The frames of a blend run along with those of its
+-- animations where these are equally long; where they are not, the blend's
+-- frame is theirs scaled, a few frames off at most for animations that are
+-- variants of one move.)
 local util = require("practice_arena.util")
 local M = {}
 
-M.VERSION = 2
+M.VERSION = 3             -- what is made from the game
+M.OLDEST = 2              -- what can still be read (no blends), until a new one has been made
 M.ATTACK = "app.motion_track.AttackCollision_Em"
 M.SHELL = "app.motion_track.ShellCreate"
 -- The tracks that make a projectile (all the track classes named like a shell, 2026-12-26).
@@ -62,7 +77,10 @@ local INFO_SIG = "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionI
 -- highest number 368).
 local BANKS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 50, 51 }
 local EMPTY, GAP, MAX_ID = 150, 300, 3000
-local MAX_TRACKS, MAX_KEYS = 64, 32
+local MAX_TRACKS, MAX_KEYS, MAX_KIDS = 64, 32, 16
+local GUARD = "hit_table_blends.json" -- (see blends_allowed)
+M.blends = nil            -- asking for the animations of a blend: nil not looked yet / "first" / "ok" / "off"
+local NONE = {}
 local LOOK_EVERY = 60     -- game updates between two looks for a monster that has no table
 local NUMBER_TYPES = { U8 = true, U16 = true, U32 = true, S8 = true, S16 = true, S32 = true }
 
@@ -161,14 +179,70 @@ function M.convert(listed)
             end
         end
     end
-    return { version = M.VERSION, monster = listed.monster, n = n, listed = listed_n, anims = anims, shells = shells, len = len }
+    -- (the list says nothing about blends: a table of the older kind)
+    return { version = M.OLDEST, monster = listed.monster, n = n, listed = listed_n, anims = anims, shells = shells, len = len }
 end
 
--- hit_table_<monster>.json as read from the file -> { anims, shells, len } (see convert), or nil
--- when it is not a table of this version.
+-- The animations a blend is made of, blends among them replaced by theirs.
+local function leaves(trees, key, into, seen, depth)
+    for _, kid in ipairs(trees[key] or NONE) do
+        if not seen[kid] then
+            seen[kid] = true
+            if trees[kid] and depth < 4 then
+                leaves(trees, kid, into, seen, depth + 1)
+            else
+                into[#into + 1] = kid
+            end
+        end
+    end
+    return into
+end
+
+-- A blend stands for the animations it is made of: all their ranges (those that overlap as
+-- one), the first projectile any of them makes, and - when the length of every one is known -
+-- the length of the shortest (past that, the blend may be over: nothing is said).
+local function resolve(tab)
+    local found = {}
+    for key in pairs(tab.trees) do
+        local kids = leaves(tab.trees, key, {}, { [key] = true }, 1)
+        local ranges, shell, shortest, whole = {}, nil, nil, #kids > 0
+        for _, kid in ipairs(kids) do
+            for _, r in ipairs(tab.anims[kid] or NONE) do ranges[#ranges + 1] = { r[1], r[2], r[3] } end
+            local s, l = tab.shells[kid], tab.len[kid]
+            if s and (shell == nil or s < shell) then shell = s end
+            if l then
+                shortest = math.min(shortest or l, l)
+            else
+                whole = false
+            end
+        end
+        table.sort(ranges, function(a, b) return a[1] < b[1] end)
+        local merged = {}
+        for _, r in ipairs(ranges) do
+            local last = merged[#merged]
+            if last and r[1] <= last[2] then
+                last[2] = math.max(last[2], r[2])
+            else
+                merged[#merged + 1] = r
+            end
+        end
+        found[key] = { ranges = merged, shell = shell, len = whole and shortest or nil }
+    end
+    for key, f in pairs(found) do
+        if #f.ranges > 0 and not tab.anims[key] then tab.anims[key] = f.ranges end
+        if f.shell and not tab.shells[key] then tab.shells[key] = f.shell end
+        if f.len and not tab.len[key] then tab.len[key] = f.len end
+    end
+end
+
+-- hit_table_<monster>.json as read from the file -> { anims, shells, len, trees } (see convert;
+-- trees = { ["bank:id" of a blend] = { "bank:id", ... } }, and the blends are in anims, shells
+-- and len with what their animations have there), or nil when it is not a table that can be
+-- read.
 function M.parse(saved)
-    if type(saved) ~= "table" or tonumber(saved.version) ~= M.VERSION or type(saved.anims) ~= "table" then return nil end
-    local out = { anims = {}, shells = {}, len = {} }
+    local version = type(saved) == "table" and tonumber(saved.version) or nil
+    if not version or version < M.OLDEST or version > M.VERSION or type(saved.anims) ~= "table" then return nil end
+    local out = { anims = {}, shells = {}, len = {}, trees = {} }
     for key, ranges in pairs(saved.anims) do
         if type(key) == "string" and type(ranges) == "table" then
             local list = {}
@@ -186,6 +260,16 @@ function M.parse(saved)
             if type(key) == "string" and tonumber(v) then out[name][key] = tonumber(v) end
         end
     end
+    for key, kids in pairs(type(saved.trees) == "table" and saved.trees or NONE) do
+        if type(key) == "string" and type(kids) == "table" then
+            local list = {}
+            for _, kid in ipairs(kids) do
+                if type(kid) == "string" then list[#list + 1] = kid end
+            end
+            if #list > 0 then out.trees[key] = list end
+        end
+    end
+    resolve(out)
     return out
 end
 
@@ -197,7 +281,7 @@ function M.load(enum, tap)
     local saved = util.load_json(name)
     if tap then tap.loaded(name, saved) end
     local tab = M.parse(saved)
-    if not tab then -- none, or one of an older kind
+    if not tab then -- none, or one that cannot be read any more
         local listed_name = "tracks_table_" .. enum .. ".json"
         local listed = util.load_json(listed_name)
         if tap then tap.loaded(listed_name, listed) end
@@ -265,7 +349,7 @@ local function new_job(enum)
     if type(game) ~= "number" then error("no sequence category 'Game'") end
     local _, types = enum_of("via.timeline.PropertyType")
     return { enum = enum, bank = 1, id = 0, miss = 0, found = false, asked = 0, listed = 0, anims = {}, n = 0,
-        shells = {}, len = {}, makes_shell = shell_hashes(), create = hash_name(M.SHELL),
+        shells = {}, len = {}, trees = {}, blends = 0, makes_shell = shell_hashes(), create = hash_name(M.SHELL),
         info = new_object("via.motion.MotionInfo"), keys = new_object("via.timeline.ClipKeyDataSet"),
         game = math.tointeger(game), types = types, track = hash_name(M.ATTACK), prop = hash_name("_RequestSetID") }
 end
@@ -285,12 +369,72 @@ local function request_keys(job, track)
     return keys
 end
 
+-- May the game be asked which animations a blend is made of? The two calls for that
+-- (MotionInfo.getChildMotionBankID and getChildMotionID) had never been made in a game when this
+-- was written. So before the first of them a note goes to a file, and the log says what is
+-- about to happen; the note is taken back once the game has answered. A note that is still
+-- there the next time means the game stopped at that point: they are not made again.
+local function blends_allowed()
+    if M.blends == nil then
+        local saved = util.load_json(GUARD)
+        if type(saved) == "table" and saved.state == "asking" then
+            M.blends = "off"
+            util.log("hit table: the animations of a blend are not asked for - the game stopped the last time they were")
+        else
+            M.blends = (type(saved) == "table" and saved.state == "ok") and "ok" or "first"
+        end
+    end
+    return M.blends ~= "off"
+end
+
+local function whole(v)
+    return v and math.floor(v) or nil
+end
+
+-- The animations the blend in job.info is made of: { "bank:id", ... }.
+local function children(info, n)
+    local list = {}
+    for i = 0, math.min(n, MAX_KIDS) - 1 do
+        local bank, id = whole(number_of(info:call("getChildMotionBankID", i))), whole(number_of(info:call("getChildMotionID", i)))
+        if bank and id then list[#list + 1] = bank .. ":" .. id end
+    end
+    return list
+end
+
+local function read_blend(job, key, kids)
+    if not blends_allowed() then return end
+    local first = M.blends == "first"
+    if first then
+        util.save_json(GUARD, { state = "asking", monster = job.enum, blend = key }, true)
+        util.log("hit table: asking the game which animations a blend is made of "
+            .. "(MotionInfo.getChildMotionBankID, getChildMotionID) - " .. job.enum .. " " .. key)
+        util.flush_log(true)
+    end
+    local ok, list = pcall(children, job.info, kids)
+    if first then
+        M.blends = "ok"
+        util.save_json(GUARD, { state = "ok" }, true)
+    end
+    if not ok then
+        M.blends = "off" -- (for this session)
+        util.log("hit table: the animations of a blend cannot be read - " .. tostring(list))
+        return
+    end
+    if #list > 0 then
+        job.trees[key] = list
+        job.blends = job.blends + 1
+    end
+end
+
 -- One animation that is there: how long it is, from where to where it switches which request
--- set of attack hitboxes on, and from when on it makes a projectile.
+-- set of attack hitboxes on, and from when on it makes a projectile - or, of a blend, which
+-- animations it is made of.
 local function read_animation(job, bank, id)
     local info, key = job.info, bank .. ":" .. id
     local length = number_of(info:call("get_MotionEndFrame"))
     if length and length > 0 then job.len[key] = length end
+    local kids = number_of(info:call("get_ChildMotionCount")) or 0
+    if kids > 0 then read_blend(job, key, kids) end
     local n = number_of(info:call("getTracksCount", job.game)) or 0
     local attack, shell, create = false, false, false
     for i = 0, math.min(n, MAX_TRACKS) - 1 do
@@ -392,9 +536,9 @@ function M.step(frame, characters)
     M.state[job.enum] = "made"
     util.save_json("hit_table_" .. job.enum .. ".json",
         { version = M.VERSION, monster = job.enum, n = job.n, listed = job.listed, anims = job.anims,
-            shells = job.shells, len = job.len }, true)
-    util.log(string.format("hit table: %s - %d animations with attack hitboxes of %d, from the game's own data",
-        job.enum, job.n, job.listed))
+            shells = job.shells, len = job.len, trees = job.trees, blends = job.blends }, true)
+    util.log(string.format("hit table: %s - %d animations with attack hitboxes of %d, and %d blends, from the game's own data",
+        job.enum, job.n, job.listed, job.blends))
     return job.enum
 end
 

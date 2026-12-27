@@ -2496,12 +2496,14 @@ do
         local table_reads = 0
         -- (how long an animation is - which is what lets the table rule a mark out - is given only
         -- for the animations of the tests of that, further down)
-        local the_table = { version = 2, monster = "EM0099_00_0", n = 7, listed = 12, anims = {
+        -- (1:895 is a blend of 1:896 and 1:897)
+        local the_table = { version = 3, monster = "EM0099_00_0", n = 9, listed = 15, anims = {
             ["1:800"] = { { 30, 45, 4 } }, ["1:821"] = { { 43, 44, 2 } }, ["1:831"] = { { 0, 20, 2 } },
             ["1:840"] = { { 30, 45, 4 } }, ["1:850"] = { { 20, 40, 6 } }, ["1:880"] = { { 40, 50, 3 } },
-            ["1:881"] = { { 5, 10, 3 } } },
+            ["1:881"] = { { 5, 10, 3 } }, ["1:896"] = { { 60, 70, 3 } }, ["1:897"] = { { 64, 80, 3 } } },
             shells = { ["1:860"] = 10 },
-            len = { ["1:860"] = 90, ["1:870"] = 200, ["1:880"] = 100, ["1:881"] = 20 } }
+            len = { ["1:860"] = 90, ["1:870"] = 200, ["1:880"] = 100, ["1:881"] = 20, ["1:896"] = 120, ["1:897"] = 110 },
+            trees = { ["1:895"] = { "1:896", "1:897" } }, blends = 1 }
         json.load_file = function(path)
             if path == TABLE then
                 table_reads = table_reads + 1
@@ -2624,7 +2626,7 @@ do
         for _ = 1, 120 do
             tick(1)
             for _, line in ipairs(moves.summary) do
-                if line == "Game data: 7 animations of Monster 99 are known to switch attack hitboxes on" then said = true end
+                if line == "Game data: 10 animations of Monster 99 are known to switch attack hitboxes on" then said = true end
             end
         end
         assert(said and table_reads == 1, "the menu says what the table holds; it is read once: " .. table_reads)
@@ -2713,6 +2715,22 @@ do
         start(7, 100); tick(200)
         start(43, 890); tick(6)
         assert(count(moves.view, "own") == 1, "an animation of unknown length is not ruled on")
+        -- A blend of animations stands for them: the stretches of both as one, from frame 60 to 80
+        names[44] = "cEm0099ActCharge"
+        start(7, 100); tick(200)
+        start(44, 895); tick(6)
+        v = moves.view
+        assert(#v.hits == 1 and count(v, "cue") == 1 and math.abs((v.hits[1].at - clock) - (60 - 6) / 60) < 0.03
+            and math.abs(v.hits[1].dur - 20 / 60) < 0.02,
+            "a blend never seen: the stretches of its animations are on the timeline: " .. #v.hits)
+        -- and it is ruled on as far as the shorter of the two goes: a hit of the body learned at
+        -- its frame 20 cannot be
+        tick(14); struck_by(sweep_ball)
+        start(7, 100); tick(200)
+        start(44, 895); tick(6)
+        v = moves.view
+        assert(count(v, "own") == 0 and count(v, "band") == 1 and count(v, "cue") == 0,
+            "a blend that has been seen: its stretch is a strip, a learned hit outside it goes: " .. count(v, "own"))
         moves.use_table = false
 
         -- A recorded fight with the table: the recorder writes down that it is used and keeps the
@@ -3057,7 +3075,28 @@ do
         "with what makes a projectile and how long the animations are")
     local bare = hit_table.parse({ version = 2, anims = {} })
     assert(bare and next(bare.shells) == nil and next(bare.len) == nil, "a table without those parts is a table")
-    assert(hit_table.parse({ version = 1, anims = {} }) == nil and hit_table.parse("x") == nil, "an older version is no table")
+    assert(hit_table.parse({ version = 1, anims = {} }) == nil and hit_table.parse("x") == nil
+        and hit_table.parse({ version = 4, anims = {} }) == nil, "a version that cannot be read is no table")
+    -- a blend stands for the animations it is made of
+    local blent = hit_table.parse({ version = 3,
+        anims = { ["2:1"] = { { 10, 20, 1 } }, ["2:2"] = { { 50, 60, 2 }, { 18, 30, 1 } }, ["2:3"] = { { 70, 80, 3 } } },
+        shells = { ["2:2"] = 44, ["2:4"] = 12 }, len = { ["2:1"] = 100, ["2:2"] = 90, ["2:3"] = 120, ["2:4"] = 60 },
+        trees = { ["50:1"] = { "2:1", "2:2" }, ["50:2"] = { "50:1", "2:4" }, ["50:3"] = { "2:1", "2:9" },
+            ["50:4"] = { "50:5" }, ["50:5"] = { "50:4", "2:3" }, ["50:6"] = "x", ["50:7"] = { 5 }, ["50:8"] = { "2:4" } } })
+    local b1 = blent.anims["50:1"]
+    assert(#b1 == 2 and b1[1][1] == 10 and b1[1][2] == 30 and b1[2][1] == 50 and b1[2][2] == 60,
+        "the stretches of its animations, those that overlap as one: " .. #b1)
+    assert(blent.shells["50:1"] == 44 and blent.len["50:1"] == 90,
+        "the first projectile any of them makes, and the length of the shortest")
+    assert(blent.anims["2:1"][1][2] == 20 and #blent.anims["2:2"] == 2, "the animations themselves are as they were")
+    assert(#blent.anims["50:2"] == 2 and blent.shells["50:2"] == 12 and blent.len["50:2"] == 60, "a blend of a blend")
+    assert(#blent.anims["50:3"] == 1 and blent.len["50:3"] == nil, "one animation of unknown length: no length for the blend")
+    assert(blent.anims["50:4"][1][1] == 70 and blent.len["50:4"] == 120 and blent.anims["50:5"][1][2] == 80,
+        "blends that name each other come to an end")
+    assert(blent.trees["50:6"] == nil and blent.trees["50:7"] == nil and blent.anims["50:6"] == nil, "what is no list of animations is left out")
+    assert(blent.anims["50:8"] == nil and blent.shells["50:8"] == 12 and blent.len["50:8"] == 60, "a blend without any stretch has none")
+    local old = hit_table.parse({ version = 2, anims = { ["2:1"] = { { 10, 20, 1 } } } })
+    assert(old and old.anims["2:1"] and next(old.trees) == nil, "a table of the kind before is still read")
     -- the file of a monster: read; or made, once, from the probe's list
     local real_load, files, read = json.load_file, {}, {}
     json.load_file = function(path)
@@ -3123,8 +3162,14 @@ do
         ["2:301"] = { length = 50, keys = { { 5, 9, 1 } }, ptype = 1 },
         ["2:302"] = { length = 50, keys = { { 5, 9, 1 } }, invalid = true },
         ["9:5"] = { length = 42, keys = { { 0, 61, 7 }, { 60, 1, 7 } } },
+        -- blends: of three animations, and of that blend and a fourth
+        ["50:7"] = { length = -1, kids = { { 2, 24 }, { 2, 187 }, { 9, 5 } } },
+        ["50:8"] = { length = -1, kids = { { 50, 7 }, { 2, 300 } } },
     }
     local asked, made_objects = {}, 0
+    local world
+    local GUARD = "PracticeArena/hit_table_blends.json"
+    local kid_calls, guard_then = 0, {}
     local function key_set()
         local o = { valid = false, ptype = 0, keys = {} }
         function o:add_ref() return self end
@@ -3168,6 +3213,14 @@ do
                 return true
             end
             if n == "get_MotionEndFrame" then return anim.length end
+            if n == "get_ChildMotionCount" then return anim.kids and #anim.kids or 0 end
+            if n == "getChildMotionBankID" or n == "getChildMotionID" then
+                assert(anim.kids and a >= 0 and a < #anim.kids, "asked only for an animation a blend has")
+                kid_calls = kid_calls + 1
+                guard_then[#guard_then + 1] = saved_tables[GUARD] and saved_tables[GUARD].state or "none"
+                if world.kid_error then error("the game does not answer this") end
+                return anim.kids[a + 1][n == "getChildMotionBankID" and 1 or 2]
+            end
             error("no such method: " .. n)
         end
         return o
@@ -3183,7 +3236,7 @@ do
         end
         return real_create(name)
     end
-    local world = { enum = "EM0088_00_0", here = true, throws = false, nothing = false }
+    world = { enum = "EM0088_00_0", here = true, throws = false, nothing = false, kid_error = false }
     local char = { get_MotionComponent = function()
         return { call = function(_, sig, bank, id, out)
             assert(sig == "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)", "asked the way the type dump says")
@@ -3199,7 +3252,7 @@ do
     end
     local files_now = {}
     json.load_file = function(path) return deep_copy(files_now[path]) end
-    hit_table.state, hit_table.job = {}, nil
+    hit_table.state, hit_table.job, hit_table.blends = {}, nil, nil
     local frame, finished = 0, nil
     local function steps(n)
         for _ = 1, n do
@@ -3222,8 +3275,8 @@ do
     local file = saved_tables["PracticeArena/hit_table_EM0088_00_0.json"]
     assert(finished == "EM0088_00_0" and hit_table.job == nil and hit_table.state["EM0088_00_0"] == "made" and file,
         "the table is finished, and the caller is told: " .. tostring(finished))
-    assert(file.version == 2 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 7,
-        "three of its seven animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
+    assert(file.version == 3 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 9,
+        "three of its nine animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
     assert(#file.anims["2:24"] == 1 and file.anims["2:24"][1][1] == 16 and file.anims["2:24"][1][2] == 31
         and file.anims["2:24"][1][3] == 0 and #file.anims["2:187"] == 2 and file.anims["2:187"][2][1] == 168
         and file.anims["2:187"][2][3] == 15 and file.anims["9:5"][1][2] == 42 and file.anims["2:300"] == nil
@@ -3233,24 +3286,71 @@ do
         and file.len["2:300"] == 50 and file.len["9:5"] == 42,
         "from when on an animation makes a projectile, and how long each is")
     assert(hit_table.parse(file).anims["2:187"][1][2] == 125, "and it reads as a table")
+    -- the blends: which animations each is made of
+    assert(file.blends == 2 and #file.trees["50:7"] == 3 and file.trees["50:7"][1] == "2:24" and file.trees["50:7"][3] == "9:5"
+        and file.trees["50:8"][1] == "50:7" and file.trees["50:8"][2] == "2:300" and file.trees["2:24"] == nil
+        and file.anims["50:7"] == nil and file.len["50:7"] == nil,
+        "a blend is listed with the animations it is made of: " .. tostring(file.blends))
+    local read = hit_table.parse(file)
+    assert(#read.anims["50:7"] == 3 and read.anims["50:7"][1][1] == 0 and read.anims["50:7"][1][2] == 42
+        and read.len["50:7"] == 31 and read.shells["50:8"] == 12 and #read.anims["50:8"] == 3,
+        "and read, it stands for them")
+    -- before the game was asked that for the first time, a note said so; it was taken back
+    assert(kid_calls == 10 and guard_then[1] == "asking" and guard_then[2] == "asking" and guard_then[#guard_then] == "ok"
+        and saved_tables[GUARD].state == "ok" and hit_table.blends == "ok",
+        "the note that the game is being asked for a blend's animations: " .. kid_calls .. " " .. tostring(guard_then[1]))
+    local said_blend = 0
+    for _, line in ipairs(util.log_lines) do
+        if line:find("asking the game which animations a blend is made of", 1, true) then said_blend = said_blend + 1 end
+    end
+    assert(said_blend == 1, "and the log said so, once: " .. said_blend)
     for key, times in pairs(asked) do assert(times == 1, "every animation is asked for once: " .. key) end
     assert(asked["0:149"] and not asked["0:150"] and asked["2:603"] and not asked["2:604"] and asked["9:305"]
-        and not asked["9:306"] and asked["51:149"] and not asked["52:0"],
+        and not asked["9:306"] and asked["50:308"] and not asked["50:309"] and asked["51:149"] and not asked["52:0"],
         "an empty bank is left after 150 numbers, a bank after 300 numbers in a row with nothing")
     check_json(file, "hit_table.json")
     assert(hit_table.status_text() == "1 table(s) made in this session", hit_table.status_text())
     -- a monster that has a table is left alone
-    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 2, anims = {} }
+    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 3, anims = {} }
     world.enum, finished, asked = "EM0077_00_0", nil, {}
     steps(120)
     assert(hit_table.state["EM0077_00_0"] == "there" and hit_table.job == nil and next(asked) == nil, "it has one: nothing is asked")
-    -- one that has a table of the older kind gets a new one
-    files_now["PracticeArena/hit_table_EM0078_00_0.json"] = { version = 1, anims = {} }
+    -- one that has a table of the kind before (it knows no blends) gets a new one
+    files_now["PracticeArena/hit_table_EM0078_00_0.json"] = { version = 2, anims = {} }
     world.enum = "EM0078_00_0"
     steps(60 - frame % 60)
     assert(hit_table.job and hit_table.job.enum == "EM0078_00_0", "a table of the older kind is made anew")
     steps(400)
-    assert(finished == "EM0078_00_0", "and finished")
+    assert(finished == "EM0078_00_0" and saved_tables["PracticeArena/hit_table_EM0078_00_0.json"].version == 3, "and finished")
+    assert(kid_calls == 20 and guard_then[11] == "ok", "the note is written the first time only")
+    finished, asked = nil, {}
+    -- the game does not answer for a blend's animations: the table is made without them
+    world.enum, world.kid_error, kid_calls = "EM0079_00_0", true, 0
+    steps(60 - frame % 60)
+    steps(400)
+    local bare_file = saved_tables["PracticeArena/hit_table_EM0079_00_0.json"]
+    assert(finished == "EM0079_00_0" and bare_file.version == 3 and bare_file.n == 3 and bare_file.blends == 0
+        and next(bare_file.trees) == nil and kid_calls == 1 and hit_table.blends == "off",
+        "no answer for a blend: the rest of the table is made, and it is not asked again: " .. kid_calls)
+    world.kid_error, finished, asked = false, nil, {}
+    -- the note is still there from the last time the game ran: it stopped there - not asked again
+    hit_table.blends, kid_calls = nil, 0
+    files_now[GUARD] = { state = "asking", monster = "EM0079_00_0", blend = "50:7" }
+    world.enum = "EM0080_00_0"
+    steps(60 - frame % 60)
+    steps(400)
+    local wary = saved_tables["PracticeArena/hit_table_EM0080_00_0.json"]
+    assert(finished == "EM0080_00_0" and wary.n == 3 and wary.blends == 0 and kid_calls == 0 and hit_table.blends == "off",
+        "the game stopped the last time a blend was asked for: not again")
+    -- a note that says it went well: asked without another note
+    hit_table.blends, kid_calls, guard_then = nil, 0, {}
+    files_now[GUARD] = { state = "ok" }
+    saved_tables[GUARD] = nil
+    world.enum = "EM0081_00_0"
+    steps(60 - frame % 60)
+    steps(400)
+    assert(finished == "EM0081_00_0" and saved_tables["PracticeArena/hit_table_EM0081_00_0.json"].blends == 2
+        and kid_calls == 10 and saved_tables[GUARD] == nil, "it went well before: asked, and no note")
     finished, asked = nil, {}
     -- the monster goes away while its table is being made: another time, from the start
     world.enum = "EM0066_00_0"

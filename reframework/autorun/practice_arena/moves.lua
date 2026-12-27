@@ -3047,7 +3047,7 @@ local function build_summary()
         local tab, n = table_of(tr), 0
         for _ in pairs(tab and tab.anims or NONE) do n = n + 1 end
         out[#out + 1] = tab and string.format("Game data: %d animations of %s are known to switch attack hitboxes on", n, tr.label)
-            or string.format("Game data: nothing for %s yet (the research probe lists a monster's animations)", tr.label)
+            or string.format("Game data: nothing for %s yet (it is read from the game while the monster is there)", tr.label)
     end
     M.summary = out
 end
