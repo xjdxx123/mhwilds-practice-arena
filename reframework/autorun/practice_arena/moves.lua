@@ -105,7 +105,16 @@ local DOWN_TIME = 2.5     -- after a hit that hurt, attacks pass through me for 
 local RESULT_SUCCESS, RESULT_PASS = 0, 2 -- app.Hit.RESULT
 local ASSUMED_WINDOW = 0.25 -- length of a protection whose end is not known yet
 local TABLE_JOIN = 0.25   -- a mark this close (s) to a stretch of the hit table is a mark for that stretch
+local TELE_PLACE = 0.25   -- a hitbox that appears this close (m) to a shell without one was announced by it ...
+local TELE_AGE = 3.0      -- ... if that shell appeared no longer ago than this (s)
+local TELE_GONE = 0.15    -- a shell not heard from for this long (s) is gone
+local TELE_LEAD = 0.5     -- an announcement is one that comes at least this long (s) before its strike
+local TELE_DUR = 0.3      -- how long a strike lasts until that has been seen (s)
+local SHELL_WINDOW = 0.4  -- a projectile live this close (s) to a learned projectile hit's moment may be that hit
+local SHELL_MISS = 2      -- times a learned projectile hit's moment came with no projectile there before it goes
+local MAX_TELE_SHAPES = 8
 M.TABLE_REACH = 12        -- further than this (m) from the monster, a hit of the table is shown faintly
+M.TELE_ON = 2             -- an announced strike is a cue when its hitbox will be on me (2) / within a step of me (1)
 -- The window of a counter (Foresight Slash ...) is remembered as its earliest and its latest catch.
 -- Up to version 11 an attack that passed through the hunter AFTER the counter had caught one was
 -- taken for a catch as well; with a mod that shields the hunter after a catch, that made Foresight
@@ -169,6 +178,7 @@ M.summary = {}            -- text lines for the menu
 M.auto = true             -- use what was learned about the hunter's own moves
 M.use_hitbox = true       -- read the monster's attack hitboxes (hitbox.lua)
 M.use_table = false       -- hits the reader has not learned: from the game's own animation data (hit_table.lua)
+M.use_shells = true       -- projectiles: judged by where I stand, from the shells that are live (shells.lua)
 M.answers = {}            -- weapon name -> { weapon, acts = { [key] = answer }, dirty }
 M.hero_events = {}        -- the last notes about the hunter's own protective moves
 M.feedback = nil          -- { text, till }: shown for a moment after a counter or a hit
@@ -180,7 +190,7 @@ M.pass_seen = {}          -- "weapon:key" -> { name, n, min, max }: attacks that
 M.probe = {}              -- field-by-field copies of damage data around hits
 M.research_types = {}     -- class names worth a type dump (guard / slide / dodge actions)
 -- Raised whenever the timing logic changes: a recorded fight says which one made its numbers.
-M.VERSION = 12
+M.VERSION = 13
 -- The fight recorder (trace.lua) sets this while it records: functions that are told everything
 -- the reader reads from the game, as it reads it. Nothing else changes while it is set.
 M.tap = nil
@@ -549,9 +559,28 @@ local function book_for(enum)
     local b = M.books[enum]
     if b then return b end
     -- rates: animation ("bank:id") -> the frames a second it usually plays at on this monster
-    b = { monster = enum, moves = {}, rates = {}, dirty = false, hb_dirty = false }
+    -- tele: kind of shell without a hitbox -> the strike it announces (see watch_shells)
+    b = { monster = enum, moves = {}, rates = {}, tele = {}, dirty = false, hb_dirty = false }
     local saved = util.load_json("moves_" .. enum .. ".json")
     if M.tap then M.tap.loaded("moves_" .. enum .. ".json", saved) end
+    if type(saved) == "table" and type(saved.tele) == "table" then
+        for name, t in pairs(saved.tele) do
+            if type(name) == "string" and type(t) == "table" and tonumber(t.d) and type(t.shapes) == "table" then
+                local shapes = {}
+                for _, sh in ipairs(t.shapes) do
+                    if type(sh) == "table" and #sh == 4 and #shapes < MAX_TELE_SHAPES then
+                        local copy = {}
+                        for i = 1, #sh do copy[i] = tonumber(sh[i]) or 0 end
+                        shapes[#shapes + 1] = copy
+                    end
+                end
+                if #shapes > 0 then
+                    b.tele[name] = { to = tostring(t.to), d = tonumber(t.d), dev = tonumber(t.dev) or 0,
+                        n = tonumber(t.n) or 1, dur = tonumber(t.dur) or TELE_DUR, shapes = shapes }
+                end
+            end
+        end
+    end
     if type(saved) == "table" and type(saved.rates) == "table" then
         for k, v in pairs(saved.rates) do
             v = tonumber(v)
@@ -569,7 +598,9 @@ local function book_for(enum)
                             local mkey = type(p.mkey) == "string" and type(p.mf) == "number" and p.mkey or nil
                             pts[#pts + 1] = { t = p.t, mkey = mkey, mf = mkey and p.mf or nil,
                                 n = tonumber(p.n) or 1, dur = tonumber(p.dur),
-                                src = (p.src == "body" or p.src == "shell") and p.src or nil }
+                                src = (p.src == "body" or p.src == "shell") and p.src or nil,
+                                kind = type(p.kind) == "string" and p.kind or nil,
+                                seen = tonumber(p.seen), miss = tonumber(p.miss) }
                         end
                     end
                 end
@@ -655,7 +686,8 @@ local function moves_file(b)
         out[key] = { name = mv.name, starts = mv.starts, pts = mv.pts, next = mv.next, ends = mv.ends,
             aim = mv.aim, gk = mv.gk, gb = mv.gb }
     end
-    return { version = 2, monster = b.monster, moves = out, rates = next(b.rates) and b.rates or nil }
+    return { version = 2, monster = b.monster, moves = out, rates = next(b.rates) and b.rates or nil,
+        tele = next(b.tele) and b.tele or nil }
 end
 
 local function hitboxes_file(b)
@@ -743,7 +775,7 @@ function M.forget()
     local enum = focus and focus.enum
     for name, b in pairs(M.books) do
         if enum == nil or name == enum then
-            b.moves = {}
+            b.moves, b.tele, b.told = {}, {}, nil
             b.dirty, b.hb_dirty = true, true
             save_book(b)
         end
@@ -1109,7 +1141,7 @@ local function begin_action(tr, key, cat, idx, now)
     mv.starts = mv.starts + 1
     book.dirty = true
     tr.key, tr.move, tr.t0 = key, mv, now
-    tr.bumped = {}
+    tr.bumped, tr.checked = {}, {}
     M.stats.starts = M.stats.starts + 1
 end
 
@@ -1454,6 +1486,13 @@ local function learn(tr, ev)
         end
         counted = true
     end
+    -- which kind of projectile it was, when the shell that hit is one that is being followed
+    local hit_by = ev.shell and tr.shells and tr.shells.by[ev.shell] or nil
+    if hit_by and found.kind ~= hit_by.name then
+        found.kind = hit_by.name
+        book.dirty = true
+    end
+    if found.miss then found.miss = nil end -- (it does come: see add_move_hits)
     tr.bumped[found] = true
     tr.burst = { p = found, first = ev.t, last = ev.t, book = book }
     if counted then
@@ -1955,6 +1994,18 @@ function M.lane_state(lane, hits, now)
     return active, wait
 end
 
+-- The kinds of shell with a hitbox that some shell without one announces (kind -> true;
+-- see watch_shells).
+local function told_kinds(book)
+    local told = book.told
+    if not told then
+        told = {}
+        for _, t in pairs(book.tele) do told[t.to] = true end
+        book.told = told
+    end
+    return told
+end
+
 -- A hit point seen once in a move that ran many times is most likely chance.
 local function worth_showing(mv, p)
     return p.n >= 2 or mv.starts <= 5
@@ -2255,8 +2306,36 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
     -- recordings that real hits have shown wrong again and again (an arm that reaches for wherever
     -- I stand, a leap that lands on me at any distance) do not overrule the hits I took
     local doubt = (mv.gb or 0) >= GEO_DOUBT and (mv.gb or 0) * 2 > (mv.gk or 0)
+    -- the kinds of projectile that are announced before they strike - once projectiles are
+    -- being followed in this fight (else nothing would announce them)
+    local told = (M.use_shells and focus and focus.shells) and told_kinds(book_for(focus.enum)) or NONE
     for _, p in ipairs(mv.pts) do
         local hide = not worth_showing(mv, p)
+        if p.src == "shell" and M.use_shells then
+            -- a projectile hit of a kind that is announced: the announcement is the mark (see watch_shells)
+            if p.kind and told[p.kind] then hide = true end
+            local ws = tr and not chained and tr.shells or nil
+            if ws and not tr.checked[p] then
+                -- its moment has passed in this run: was a projectile there?
+                local eta0
+                if p.mkey and p.mkey == tr.mkey and tr.frame then
+                    eta0 = (p.mf - tr.frame) / tr.rate
+                else
+                    eta0 = start_in + p.t - elapsed
+                end
+                if eta0 <= -SHELL_WINDOW then
+                    tr.checked[p] = true
+                    if (ws.loose_t or -math.huge) >= now + eta0 - SHELL_WINDOW then
+                        p.seen = (p.seen or 0) + 1
+                    else
+                        p.miss = (p.miss or 0) + 1
+                    end
+                    book_for(tr.enum).dirty = true
+                end
+            end
+            -- no projectile was there when its moment came, again and again: it was chance
+            if (p.miss or 0) >= SHELL_MISS and (p.miss or 0) > (p.seen or 0) then hide = true end
+        end
         if not hide and others and p.mkey then
             -- a hit learned in the OTHER animation of this move (its left hand, say): not in this run
             local here, there = false, false
@@ -2379,6 +2458,154 @@ local function add_chain(book, mv, elapsed, start_in, prob, depth, hits, now, hl
     return best, best_p, best_loose
 end
 
+------------------------------------------------------------------------
+-- Projectiles, by where I stand
+--
+-- A projectile is a "shell": a game object of its own (shells.lua). What a
+-- fight against Rey Dau showed (2026-12-26, 431 shells): none of them flies.
+-- A bolt of lightning is a shell with a hitbox - a ball of 2 m that lasts
+-- 0.3 s - and it is announced: about a second before it, a shell WITHOUT a
+-- hitbox appears at the very place it will strike (155 of 200 strikes; the
+-- place was the same to the centimetre, the delay 1.0 to 1.3 s depending on
+-- the kind of announcing shell and steady within 0.1 s). And whether a
+-- strike hits is a matter of where the hunter stands: of 156 bolts 3 hit,
+-- with the hunter within 0.4 m of the ball, and none of those further away.
+--
+-- So: which kind of shell announces which strike, after how long and with
+-- which hitboxes, is learned by watching (book.tele, kept with the moves).
+-- A shell of such a kind that is live is a mark on the timeline - a cue when
+-- its strike will be on the hunter, a faint one when it will not. And a
+-- projectile hit that was learned by being hit (which says when, not where)
+-- gives way: once it is known to be of a kind that is announced (the hit
+-- notes which shell it was), it is not shown any more - the announcement
+-- comes a second ahead and knows the place. A learned hit of a kind that is
+-- not announced, or of a kind nobody knows, is shown as before.
+--
+-- The other thing that fight showed: of 75 cues for projectiles that stayed
+-- up and nothing came, 68 were for a moment at which no projectile of the
+-- monster was anywhere. A hit by a projectile is noted for the move that is
+-- running when it lands - but lightning that was called a moment ago lands
+-- during whatever comes next, a roar or the monster's own flinch. Such a
+-- learned hit is chance. So every learned projectile hit is checked, once
+-- per run of its move: when its moment has passed, was a projectile with a
+-- hitbox live around it - one that nothing announced (an announced one has
+-- its own mark)? If not, twice and more often than it was, the hit is not
+-- shown any more (being hit there again brings it back).
+--
+-- A beam is not announced, or only a moment before; where it goes is not
+-- known before it is there. Its learned hits stay cues as before.
+------------------------------------------------------------------------
+
+-- Once per game update: the shells of the watched monsters that are live now (shells.take).
+local function watch_shells(live, now)
+    for _, sh in ipairs(live) do
+        local tr, first = sh.tr, sh.shapes[1]
+        if tr and not sh.own and first then
+            local ws = tr.shells
+            if not ws then
+                ws = { by = {}, list = {} }
+                tr.shells = ws
+            end
+            local e = ws.by[sh.id]
+            if e then
+                e.last = now
+            else
+                -- (where it is: of a shell without a hitbox the place itself, else its first hitbox)
+                e = { id = sh.id, name = tostring(sh.name), first = now, last = now, marker = sh.sets == "p",
+                    x = first[1], y = first[2], z = first[3] }
+                ws.by[sh.id] = e
+                ws.list[#ws.list + 1] = e
+                if not e.marker then
+                    -- a hitbox. Was it announced: by a shell without one that appeared a moment ago
+                    -- at this very place?
+                    local best, near = nil, TELE_PLACE
+                    for _, m in ipairs(ws.list) do
+                        if m.marker and not m.struck and now - m.first <= TELE_AGE then
+                            local d = math.sqrt((m.x - e.x) ^ 2 + (m.y - e.y) ^ 2 + (m.z - e.z) ^ 2)
+                            if d <= near then best, near = m, d end
+                        end
+                    end
+                    -- (a beam - a capsule - starts at such a place too, but points another way and grows
+                    -- as it goes: where it will be is not known from the place. And a shell that comes
+                    -- with its strike announces nothing.)
+                    local ball = true
+                    for _, s in ipairs(sh.shapes) do
+                        if s[5] then ball = false end
+                    end
+                    if best and ball and now - best.first >= TELE_LEAD then
+                        best.struck, e.by = true, best
+                        local book = book_for(tr.enum)
+                        local t, delay = book.tele[best.name], now - best.first
+                        if not t or t.to ~= e.name then -- (another strike than before: the newer one counts)
+                            t = { to = e.name, d = delay, dev = 0, n = 0, dur = TELE_DUR }
+                            book.tele[best.name] = t
+                        end
+                        t.n = t.n + 1
+                        local k = math.min(t.n, 8)
+                        t.dev = round(t.dev + (math.abs(delay - t.d) - t.dev) / k, 3)
+                        t.d = round(t.d + (delay - t.d) / k, 3)
+                        -- its hitboxes, seen from the place that announced it
+                        local shapes = {}
+                        for i = 1, math.min(#sh.shapes, MAX_TELE_SHAPES) do
+                            local s = sh.shapes[i]
+                            shapes[i] = { round(s[1] - best.x, 2), round(s[2] - best.y, 2), round(s[3] - best.z, 2), round(s[4], 2) }
+                        end
+                        t.shapes = shapes
+                        book.dirty, book.told = true, nil
+                    end
+                end
+            end
+        end
+    end
+    -- those that are gone. A shell without a hitbox is kept for a while after it has gone: its
+    -- strike may come a little later than it goes.
+    for _, tr in ipairs(tracks) do
+        local ws = tr.shells
+        if ws then
+            for i = #ws.list, 1, -1 do
+                local e = ws.list[i]
+                -- (when a projectile with a hitbox that nothing announced was last live)
+                if not e.marker and not e.by and e.last == now then ws.loose_t = now end
+                local gone
+                if e.marker then gone = now - e.first > TELE_AGE else gone = now - e.last > TELE_GONE end
+                if gone then
+                    if e.by then -- an announced strike has ended: how long it lasted
+                        local t = book_for(tr.enum).tele[e.by.name]
+                        if t and t.to == e.name then
+                            t.dur = round(t.dur + ((e.last - e.first) - t.dur) / math.min(t.n, 8), 3)
+                        end
+                    end
+                    ws.by[e.id] = nil
+                    table.remove(ws.list, i)
+                end
+            end
+        end
+    end
+end
+
+-- The strikes that are announced right now for the monster of track `tr`: for each when it
+-- comes (eta, seconds from now), how long it lasts, and whether it will be on the hunter (on).
+local function announced(tr, now)
+    local ws = tr and tr.shells
+    if not M.use_shells or not ws or not me.pos then return NONE end
+    local tele, out = book_for(tr.enum).tele, nil
+    local hx, hy, hz = me.pos.x, me.pos.y, me.pos.z
+    for _, e in ipairs(ws.list) do
+        local t = e.marker and not e.struck and tele[e.name] or nil
+        if t then
+            local eta = e.first + t.d - now
+            if eta > -0.3 - t.dur and eta < 10 then
+                -- its hitboxes (balls), where they will be: around the place that announces it
+                local shapes = {}
+                for i, s in ipairs(t.shapes) do shapes[i] = { s[1] + e.x, s[2] + e.y, s[3] + e.z, s[4] } end
+                out = out or {}
+                out[#out + 1] = { eta = eta, dur = t.dur, on = reach_of(shapes, hx, hy, hz) >= M.TELE_ON, e = e }
+            end
+        end
+    end
+    return out or NONE
+end
+
 -- The table of when this monster's animations can hit (hit_table.lua), or nil. Read once per
 -- monster, when it is first asked for.
 local function table_of(tr)
@@ -2462,7 +2689,11 @@ local function build_view(now)
         hl = { x, y, z }
     end
     local hits = {}
+    local strikes = announced(tr, now)
     add_move_hits(mv, tr, elapsed, 0, hl, 99, false, hits, now)
+    for _, a in ipairs(strikes) do
+        hits[#hits + 1] = { at = now + a.eta, n = 2, dur = a.dur, shell = true, id = a.e, mv = mv, info = (not a.on) or nil }
+    end
     -- for the moves that follow: where I will be for the monster once the running move has carried it along
     local hl_next = hl
     local hb = M.use_hitbox and not hitbox.disabled and fitting(mv, tr)[1] or nil
@@ -2532,7 +2763,7 @@ local function audit_close(e)
         m.false_alarm = m.false_alarm + 1
         audit_log(c, { name = e.name, what = "false alarm", src = e.shell and "shell" or e.src, chained = e.chained or nil,
             shown = round(shown, 2), at = e.where, turn = turn ~= 0 and turn or nil, stuck = e.stuck or nil,
-            t = e.t0 and round(e.at - e.t0, 2) or nil }, c.false_log, AUDIT_FALSE_LOG)
+            t = e.t0 and round(e.at - e.t0, 2) or nil, clock = round(e.at, 2) }, c.false_log, AUDIT_FALSE_LOG)
     elseif e.gone and shown >= 0.3 then
         c.withdrawn = c.withdrawn + 1
     end
@@ -2684,7 +2915,7 @@ audit_hit = function(tr, ev, rec)
     m.n, m[what], m.lead = m.n + 1, m[what] + 1, round(m.lead + lead, 3)
     local entry = { name = name, what = what, lead = round(lead, 2), t = round(t, 2), result = ev.result,
         body = ev.body, faint = faint or nil, gain = mv and mv.aim and mv.aim.g or nil,
-        motion = tr.mkey, warned = warned > 0 and round(warned, 2) or nil }
+        motion = tr.mkey, warned = warned > 0 and round(warned, 2) or nil, clock = round(ev.t, 2) }
     if best then
         entry.src, entry.chained = best.shell and "shell" or best.src, best.chained or nil
         entry.seen = round(ev.t - best.born, 2)   -- how long any mark for this moment was on the timeline
@@ -2853,17 +3084,16 @@ function M.update(frame)
             table.remove(tracks, i)
         end
     end
-    -- The projectiles and beams that are live right now (shells.lua). Nothing is done with them
-    -- yet: they are handed to the fight recorder, so that what to do with them can be tried on
-    -- recorded fights.
+    -- The projectiles and beams that are live right now (shells.lua): for the fight recorder, and
+    -- for the strikes they announce (watch_shells).
     local live = shells.take()
-    if M.tap and #live > 0 then
-        for _, sh in ipairs(live) do
-            sh.tr = sh.owner and by_obj[sh.owner] or nil
-            sh.own = sh.owner ~= nil and sh.owner == me.obj
-        end
-        M.tap.shells(live)
+    for _, sh in ipairs(live) do
+        sh.tr = sh.owner and by_obj[sh.owner] or nil
+        sh.own = sh.owner ~= nil and sh.owner == me.obj
     end
+    if M.tap and #live > 0 then M.tap.shells(live) end
+    local ok_shells, err_shells = pcall(watch_shells, live, now)
+    if not ok_shells then warn_once("shells", "cannot follow the projectiles: " .. tostring(err_shells)) end
     process_notes()
     process_hits()
     local t_view = util.clock()

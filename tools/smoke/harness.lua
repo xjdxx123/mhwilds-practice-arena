@@ -2663,6 +2663,235 @@ do
         logs[#logs + 1] = "harness: hit table in the move reader ok"
     end)()
 
+    -- Projectiles, by where I stand (moves.lua: watch_shells). A bolt of lightning is announced: a
+    -- shell without a hitbox appears where it will strike, a second ahead. Which kind announces
+    -- which strike is learned by watching; then a live announcement is a mark - a cue when the
+    -- strike will be on me, a faint one when not. And a learned projectile hit whose moment keeps
+    -- coming with no projectile there was chance. (In a function of its own, as above.)
+    ;(function()
+        local shells = require("practice_arena.shells")
+        local real_take, real_note, real_load3 = shells.take, shells.note_hit, json.load_file
+        local live_now, hit_shell = {}, nil           -- the shells that are live: id -> { name, sets, shapes }
+        shells.take = function()
+            local ids, out = {}, {}
+            for id in pairs(live_now) do ids[#ids + 1] = id end
+            table.sort(ids)
+            for i, id in ipairs(ids) do
+                local sh = live_now[id]
+                out[i] = { key = 800000 + id, id = id, owner = 700800, name = sh.name, sets = sh.sets, shapes = sh.shapes }
+            end
+            return out
+        end
+        shells.note_hit = function(_, ev) ev.shell = hit_shell end
+        local MARK, BOLT, BEAM = "Em0099_Shell#MARK", "Em0099_Shell#BOLT", "Em0099_Shell#BEAM"
+        local function mark(id, x, z, name) live_now[id] = { name = name or MARK, sets = "p", shapes = { { x, 0, z, 0 } } } end
+        local function bolt(id, x, z, name) live_now[id] = { name = name or BOLT, sets = "15y", shapes = { { x, 0, z, 2.0 } } } end
+        local function beam(id, x, z) live_now[id] = { name = BEAM, sets = "3y", shapes = { { x, 0, z, 0.8, x, 0, z + 9 } } } end
+        local function gone(id) live_now[id] = nil end
+        local nobody = { __addr = 700998, get_address = function(self) return self.__addr end }
+        local function shell_hit(id)                  -- the hunter is hit by a projectile (that shell, or one nobody knows)
+            hit_shell = id
+            local hit = hit_from(em_obj)
+            local base = hit.call
+            hit.call = function(self, n)
+                if n == "get_AttackCollidable" then return nobody end
+                return base(self, n)
+            end
+            h_touch.pre({ 0, hunter, hit }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit })
+            tick(1)
+            hit_shell = nil
+        end
+        local function marks(view, what)              -- "told": announced strikes; "learned": learned projectile hits
+            local out = {}
+            for _, h in ipairs(view.hits) do
+                local is = h.shell and (h.id.marker and "told" or "learned") or "other"
+                if is == what then out[#out + 1] = h end
+            end
+            return out
+        end
+        local book = moves.books["EM0099_00_0"]
+        local c = moves.stats.cue
+        names[41], names[42] = "cEm0099ActStorm", "cEm0099ActHowl"
+        assert(moves.use_shells == true, "projectiles are judged by where I stand unless that is switched off")
+
+        -- a volley nobody has seen: a shell without a hitbox, and a second later a ball at its place
+        hpos = vec(30, 0, 30)
+        start(7, 100); tick(200)
+        start(41, 900); tick(10)
+        mark(1, 5, 5); tick(1)
+        local t_mark = clock
+        mark(90, 50, 50, "Em0099_Shell#OTHER")        -- (another one, elsewhere: it announces nothing)
+        tick(30)
+        assert(#marks(moves.view, "told") == 0 and next(book.tele) == nil, "a shell that announces nothing known is no mark")
+        tick(30); gone(1); bolt(2, 5, 5); tick(1)
+        gone(90)
+        assert(book.tele["Em0099_Shell#OTHER"] == nil, "a shell elsewhere did not announce this strike")
+        local t = book.tele[MARK]
+        assert(t and t.to == BOLT and t.n == 1 and math.abs(t.d - (clock - t_mark)) < 0.01 and #t.shapes == 1
+            and t.shapes[1][1] == 0 and t.shapes[1][3] == 0 and t.shapes[1][4] == 2.0,
+            "a hitbox appears where a shell without one was: that kind announces this strike, this long ahead")
+        tick(29); gone(2); tick(12)
+        assert(math.abs(t.dur - 0.48) < 0.04, "and how long the strike lasts: " .. tostring(t.dur))
+
+        -- the next one, where I stand: a cue from the moment it is announced
+        start(7, 100); tick(200)
+        start(41, 900); tick(10)
+        hpos = vec(8, 0, 8)
+        mark(3, 8, 8); tick(1)
+        local m = marks(moves.view, "told")
+        assert(#m == 1 and not m[1].info and m[1].n == 2 and math.abs((m[1].at - clock) - t.d) < 0.01 and m[1].dur == t.dur
+            and m[1].mv == book.moves["2/41"], "an announced strike that will be on me: a cue, a second ahead: " .. #m)
+        hpos = vec(30, 0, 30); tick(1)
+        m = marks(moves.view, "told")
+        assert(#m == 1 and m[1].info == true, "I have walked away: it will not be on me - faint")
+        hpos = vec(9.5, 0, 8); tick(1)
+        m = marks(moves.view, "told")
+        assert(#m == 1 and not m[1].info, "a step and a half from its middle is inside a ball of 2 m: a cue again")
+        hpos = vec(8, 0, 8)
+        moves.draw()
+        tick(58); gone(3); bolt(4, 8, 8); tick(1)
+        assert(#marks(moves.view, "told") == 0, "the strike is there: its announcement is no mark any more")
+        local hits_before = c.hits
+        shell_hit(4)
+        local last = c.log[#c.log]
+        assert(c.hits == hits_before + 1 and last.src == "shell" and last.what == "early" and last.lead > 0.9 and last.name == "Storm",
+            "the cue check: the cue was up a second before the bolt hit: " .. tostring(last.what) .. " " .. tostring(last.lead))
+        tick(17); gone(4); tick(12)
+        local pt = book.moves["2/41"].pts[1]
+        assert(#book.moves["2/41"].pts == 1 and pt.src == "shell" and pt.kind == BOLT and t.n == 2,
+            "the hit is noted with the kind of projectile it was: " .. tostring(pt.kind))
+
+        -- a projectile hit of a kind that is announced is not shown by itself
+        start(7, 100); tick(200)
+        start(41, 900); tick(20)
+        assert(#moves.view.hits == 0, "a learned hit of an announced kind gives way to the announcement: " .. #moves.view.hits)
+        mark(5, 20, 20)
+        moves.use_shells = false
+        tick(1)
+        assert(#marks(moves.view, "learned") == 1 and #marks(moves.view, "told") == 0,
+            "switched off: the learned hit as before, and no announcement")
+        moves.use_shells = true
+        tick(1)
+        assert(#marks(moves.view, "learned") == 0 and #marks(moves.view, "told") == 1 and marks(moves.view, "told")[1].info == true,
+            "switched on again")
+        gone(5)
+
+        -- a beam starts where a shell without a hitbox was, too - but where it goes is not known:
+        -- it is no announcement. Nor is a shell that comes with its strike.
+        start(7, 100); tick(200)
+        mark(6, 2, 2); tick(61); gone(6); beam(7, 2, 2); tick(1)
+        assert(book.tele[MARK] == t and t.n == 2 and t.to == BOLT, "a beam is not an announced strike")
+        tick(17); gone(7); tick(12)
+        mark(8, 1, 1, "Em0099_Shell#AURA"); tick(12); bolt(9, 1, 1, "Em0099_Shell#PULSE"); tick(1)
+        assert(book.tele["Em0099_Shell#AURA"] == nil, "a strike that comes with its shell was not announced")
+        gone(8); gone(9); tick(200)
+        -- an announcement may be gone a moment before its strike comes
+        mark(13, 3, 3, "Em0099_Shell#EARLY"); tick(61); gone(13); tick(19); bolt(14, 3, 3, "Em0099_Shell#LATE"); tick(1)
+        assert(book.tele["Em0099_Shell#EARLY"] and math.abs(book.tele["Em0099_Shell#EARLY"].d - 80 / 60) < 0.01,
+            "a strike a third of a second after its announcement went is still that one's")
+        gone(14); tick(200)
+
+        -- a projectile hit that was learned by being hit, in a move that shoots nothing: chance.
+        -- Its moment comes twice with no projectile there: it is not shown any more.
+        start(42, 910); tick(30); shell_hit(nil)
+        local howl = book.moves["2/42"].pts[1]
+        assert(howl.src == "shell" and howl.kind == nil and howl.miss == nil, "a hit by a projectile nobody followed")
+        for run = 1, 2 do
+            start(7, 100); tick(200)
+            start(42, 910); tick(20)
+            assert(#marks(moves.view, "learned") == 1, "shown as before, run " .. run)
+            tick(60)
+            assert(howl.miss == run and howl.seen == nil, "its moment came and no projectile was there: " .. tostring(howl.miss))
+        end
+        start(7, 100); tick(200)
+        start(42, 910); tick(20)
+        assert(#moves.view.hits == 0, "twice: it was chance, and is not shown")
+        moves.use_shells = false
+        tick(1)
+        assert(#marks(moves.view, "learned") == 1, "switched off: every learned hit as before")
+        moves.use_shells = true
+        -- being hit there again brings it back
+        tick(10); shell_hit(nil)
+        assert(howl.miss == nil and howl.n == 2, "hit there again: it does come")
+        start(7, 100); tick(200)
+        start(42, 910); tick(20)
+        assert(#marks(moves.view, "learned") == 1, "and is shown again")
+        -- a projectile that nothing announced is live around its moment: that may be it
+        beam(10, 40, 40); tick(20); gone(10); tick(40)
+        assert(howl.seen == 1 and howl.miss == nil, "a projectile was there: " .. tostring(howl.seen))
+        -- an announced strike around its moment does not count: that one has its own mark
+        start(7, 100); tick(150)
+        mark(11, 40, 40); tick(50)
+        start(42, 910); tick(11)
+        gone(11); bolt(12, 40, 40); tick(18); gone(12); tick(40)
+        assert(howl.seen == 1 and howl.miss == 1, "only an announced strike was there: " .. tostring(howl.seen)
+            .. " " .. tostring(howl.miss))
+
+        -- kept with the moves, and read again
+        moves.save_all()
+        local file = saved_tables["PracticeArena/moves_EM0099_00_0.json"]
+        assert(file.tele[MARK].to == BOLT and file.tele[MARK].n == 3 and file.tele[MARK].shapes[1][4] == 2.0
+            and file.tele["Em0099_Shell#EARLY"].to == "Em0099_Shell#LATE",
+            "what announces what is saved with the moves")
+        local copy = deep_copy(file)
+        copy.tele["Em0099_Shell#BROKEN"] = { to = "x", d = 1, shapes = { { 0, 0, 0, 1, 2, 2, 2 } } }
+        json.load_file = function(path)
+            if path == "PracticeArena/moves_EM0099_00_0.json" then return deep_copy(copy) end
+            return real_load3(path)
+        end
+        moves.books["EM0099_00_0"] = nil
+        start(7, 100); tick(5)
+        book = moves.books["EM0099_00_0"]
+        local again = book.moves["2/42"].pts[1]
+        assert(book.tele[MARK].d == t.d and book.tele[MARK].shapes[1][4] == 2.0 and book.tele["Em0099_Shell#BROKEN"] == nil
+            and book.moves["2/41"].pts[1].kind == BOLT and again.seen == 1 and again.miss == 1,
+            "and read back - without what is not a ball")
+        json.load_file = real_load3
+
+        -- a recorded fight with projectiles: the playback outside the game must come to the same
+        local trace = require("practice_arena.trace")
+        moves.save_all()
+        json.load_file = function(path) return deep_copy(saved_tables[path]) end
+        trace.start()
+        assert(trace.active and moves.tap, "the recorder did not start: " .. tostring(trace.state))
+        hpos = vec(8, 0, 8)
+        start(7, 100); tick(30)
+        start(41, 900); tick(10)
+        mark(21, 8, 8); tick(61); gone(21); bolt(22, 8, 8); tick(1); shell_hit(22); tick(17); gone(22); tick(20)
+        start(7, 100); tick(100)
+        start(41, 900); tick(10)
+        mark(23, 20, 20); tick(61); gone(23); bolt(24, 20, 20); tick(18); gone(24); tick(20)
+        moves.use_shells = false
+        start(7, 100); tick(60)
+        start(41, 900); tick(10)
+        mark(25, 8, 8); tick(61); gone(25); bolt(26, 8, 8); tick(18); gone(26); tick(20)
+        moves.use_shells = true
+        tick(30)
+        local id, cue = trace.active.id, moves.stats.cue
+        assert(cue.hits == 1 and cue.early == 1 and cue.log[1].src == "shell",
+            "the recorded fight: a bolt that was announced where I stood, and hit: " .. cue.hits .. " " .. cue.early)
+        trace.stop("harness: projectiles")
+        json.load_file = real_load3
+        local off, shells_written = false, 0
+        for path, tbl in pairs(saved_tables) do
+            if path:sub(1, #TRACE_DIR + #id + 2) == TRACE_DIR .. id .. "_c" then
+                for _, e in ipairs(tbl.frames) do
+                    if type(e) == "table" and e.k == "cfg" and e.use_shells == false then off = true end
+                    if type(e) == "string" and e:find("|S", 1, true) then shells_written = shells_written + 1 end
+                end
+            end
+        end
+        assert(off and shells_written > 200, "the recording has the shells, and says when they were not used: " .. shells_written)
+        shells.take, shells.note_hit = real_take, real_note
+        hpos = vec(0, 0, 0)
+        tick(12)
+        moves.forget()
+        assert(next(moves.books["EM0099_00_0"].tele) == nil and next(moves.books["EM0099_00_0"].moves) == nil,
+            "forgetting a monster forgets what announces what")
+        logs[#logs + 1] = "harness: projectiles by where I stand ok"
+    end)()
+
     -- a dead monster is dropped
     st.dead = true
     tick(11)
@@ -2765,6 +2994,23 @@ do
     imgui.checkbox = real_checkbox
     run(cb.update)
     assert(moves.use_table == false, "unticked: off")
+    -- projectiles by where I stand: on unless switched off
+    assert(moves.use_shells == true, "projectiles are judged by where I stand unless that is switched off")
+    set = false
+    imgui.checkbox = function(label, v)
+        if label:find("^Lightning and the like") and set ~= nil then return true, set end
+        return real_checkbox(label, v)
+    end
+    run(cb.ui)
+    set = nil
+    for _ = 1, 130 do run(cb.update) end
+    assert(moves.use_shells == false and saved_tables["PracticeArena/config.json"].move_shell_place == false,
+        "unticked in the menu: off, and stored")
+    set = true
+    run(cb.ui)
+    imgui.checkbox = real_checkbox
+    run(cb.update)
+    assert(moves.use_shells == true, "ticked again: on")
     logs[#logs + 1] = "harness: hit table ok"
 end
 

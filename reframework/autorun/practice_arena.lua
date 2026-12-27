@@ -86,6 +86,8 @@ local function load_config()
     cfg.move_show_single = flag(saved.move_show_single, true)
     cfg.move_auto = flag(saved.move_auto, true)
     cfg.move_hitbox = flag(saved.move_hitbox, true)
+    -- projectiles that are announced (lightning): a cue only when the strike will be where I stand
+    cfg.move_shell_place = flag(saved.move_shell_place, true)
     -- experiment: hits the reader has not learned, from the game's own animation data (hit_table.lua)
     cfg.move_table = flag(saved.move_table, false)
     cfg.move_check = flag(saved.move_check, true)
@@ -563,6 +565,7 @@ local function game_update()
     moves.auto = cfg.move_auto == true
     moves.use_hitbox = cfg.move_hitbox == true
     moves.use_table = cfg.move_table == true
+    moves.use_shells = cfg.move_shell_place == true
     moves.show_check = cfg.move_check == true
     moves.set_preset(cfg.move_preset, (cfg.move_leads[cfg.move_preset] or 100) / 1000)
     shells.enabled = cfg.move_shells == true and cfg.move_reader == true
@@ -987,9 +990,11 @@ local function draw_moves()
     changed, v = imgui.checkbox("After each hit, say how long before it the cue was up (cue check)", cfg.move_check == true)
     set_cfg("move_check", changed, v)
     for _, line in ipairs(moves.summary) do imgui.text(line) end
-    changed, v = imgui.checkbox("Look for projectiles and beams and read their hitboxes (research: not used for cues yet)",
-        cfg.move_shells == true)
+    changed, v = imgui.checkbox("Look for projectiles and beams and read where they are", cfg.move_shells == true)
     set_cfg("move_shells", changed, v)
+    changed, v = imgui.checkbox("Lightning and the like that is announced on the ground: a cue only when it will be where I stand",
+        cfg.move_shell_place == true)
+    set_cfg("move_shell_place", changed, v)
     imgui.text("Projectiles: " .. shells.status_text())
     changed, v = imgui.checkbox(
         "Research: read what the game keeps about a monster's animations (writes tracks_probe.json, tracks_trail.json)",

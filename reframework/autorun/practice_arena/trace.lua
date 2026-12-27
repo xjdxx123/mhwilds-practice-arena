@@ -225,10 +225,17 @@ end
 -- What the reader tells (moves.tap)
 ------------------------------------------------------------------------
 
+-- (false when the judging of projectiles is switched off, else nothing: it is on unless somebody
+-- says otherwise, and a recording of before it existed says nothing)
+local function shells_off()
+    if moves.use_shells == false then return false end
+    return nil
+end
+
 local function settings()
     return { lead = moves.lead, cue = moves.cue, show_single = moves.show_single, auto = moves.auto,
         use_hitbox = moves.use_hitbox, show_check = moves.show_check, hitbox_off = hitbox.disabled or false,
-        use_table = moves.use_table or nil }
+        use_table = moves.use_table or nil, use_shells = shells_off() }
 end
 
 local function tap_frame(frame, now)
@@ -237,7 +244,8 @@ local function tap_frame(frame, now)
     local c = rec.cfg
     if c.lead ~= moves.lead or c.cue ~= moves.cue or c.show_single ~= moves.show_single or c.auto ~= moves.auto
         or c.use_hitbox ~= moves.use_hitbox or c.show_check ~= moves.show_check
-        or c.hitbox_off ~= (hitbox.disabled or false) or c.use_table ~= (moves.use_table or nil) then
+        or c.hitbox_off ~= (hitbox.disabled or false) or c.use_table ~= (moves.use_table or nil)
+        or c.use_shells ~= shells_off() then
         rec.cfg = settings()
         local t = settings()
         t.k = "cfg"
