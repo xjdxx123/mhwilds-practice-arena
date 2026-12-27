@@ -73,6 +73,11 @@ local AIM_MAX = math.rad(100) -- the most a monster is taken to turn toward the 
 local AIM_SURE = 3        -- comparisons of two runs it takes to believe that a move does NOT turn after the hunter
 local AIM_NONE = 0.3      -- ... and the share of the way it then turned at most
 local HUNTER_RADIUS = 0.45
+-- Of two moments at which a recording has the hitboxes of one attack on me, the hits I took say
+-- which is the strike (see add_move_hits): the other one is a brush when the two are GRAZE_GAP (s)
+-- or more apart, the hits I took within GRAZE_NEAR (s) of it are fewer than one in GRAZE_SHARE of
+-- those around the strike, and those are GRAZE_MIN or more.
+local GRAZE_GAP, GRAZE_NEAR, GRAZE_SHARE, GRAZE_MIN = 0.3, 0.25, 8, 5
 -- Recordings hold a sample about every 0.05 s. In that time a wing or a head moves metres
 -- (measured in the game: 2 to 9 m), right across the hunter: the way in between is tested too.
 local SWEEP_STEP = 0.6    -- a shape that moved less than this (m) between two samples needs no look in between
@@ -99,6 +104,8 @@ local STICK_TIME = 0.3    -- ... and a hitbox was ON me this short a time (s) ag
                           -- (2026-12-22): kept up for as long as it passed close by, such cues were 29 of
                           -- 43 false alarms and the cue of 2 hits in 150 - so only long enough not to flicker
 local GEO_DOUBT = 3       -- real hits a move's recordings got wrong before they stop overruling hits I took
+local RATE_SPAN = 0.045   -- how fast an animation plays is measured over stretches this long (s) ...
+local RATE_SKIP = 3       -- ... from its third step on (see read_motion)
 local RATE_MIN_TIME = 0.1  -- an animation has to play this long (s) for its speed to be remembered
 local OFF_MIN_HITS = 5     -- hits I took at one point of a move before they say when that hit "usually" comes
 local OFF_MAX = 0.25       -- a recording that has that hit this much (s) earlier or later is of an unusual run
@@ -1168,10 +1175,27 @@ local function read_motion(tr, now)
         if tr.frame and tr.last_t then
             local df, dt = f - tr.frame, now - tr.last_t
             if df > 0 and dt > 0 then
-                local r = df / dt
-                if r > 5 and r < 600 then tr.rate = tr.rate + (r - tr.rate) * 0.25 end
+                -- How fast it plays: frames over time, summed over RATE_SPAN - not step by step, and
+                -- not in its first steps. An animation that begins skips frames (4.8 frames in 0.011 s,
+                -- then 2.7 in 0.02, 2026-12-27: 432 and 135 a second in a roar that runs at 71), and
+                -- two updates may come a hundredth of a second apart. Taken step by step that made the
+                -- speed 160 for a moment, and the roar's hit - a second away - half a second away:
+                -- "NOW", for two updates, half a second early. (And no stretch counts for more than
+                -- twice or less than half the speed so far.)
+                if tr.mframes >= RATE_SKIP then
+                    tr.r_df, tr.r_dt = (tr.r_df or 0) + df, (tr.r_dt or 0) + dt
+                    if tr.r_dt >= RATE_SPAN then
+                        local r = tr.r_df / tr.r_dt
+                        if r > 5 and r < 600 then
+                            r = math.max(tr.rate / 2, math.min(tr.rate * 2, r))
+                            tr.rate = tr.rate + (r - tr.rate) * 0.5
+                        end
+                        tr.r_df, tr.r_dt = nil, nil
+                    end
+                end
             elseif df < 0 then
                 tr.m_loop = true -- it started over: its frames say nothing about its speed
+                tr.r_df, tr.r_dt = nil, nil
             end
         end
     else
@@ -1191,6 +1215,7 @@ local function read_motion(tr, now)
         end
         tr.mframes = 0
         tr.m_t0, tr.m_f0, tr.m_loop = now, f, nil
+        tr.r_df, tr.r_dt = nil, nil
         if book.rates[mkey] then tr.rate = book.rates[mkey] end
     end
     tr.mkey, tr.frame, tr.last_t = mkey, f, now
@@ -2328,10 +2353,47 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
     for _, hb in ipairs(use) do
         local reach, e_rec, speed, eta_of = NONE, elapsed - start_in, nil, nil
         if hl then reach, e_rec, speed, eta_of = geo_hits(hb, tr, elapsed, start_in, hl, now, chained, hits, 0.15, gain) end
+        -- A monster that rears up before it slams its body down has its hitboxes on from the
+        -- rearing. Where I stand next to it the recording has them brush me then, a second before
+        -- the slam - and as I move, deeper or not at all from one look to the next. In two fights
+        -- (Uth Duna, 2026-12-26) nine such cues came, each a second early, none followed by a hit.
+        -- What tells the brush from the strike is where I was hit: there, in all the fights, three
+        -- times; at the slam, forty times. Such a mark is shown faintly.
+        if #reach >= 2 then
+            local function taken(h) -- how often I was hit by the monster's body around the moment of this mark
+                local n = 0
+                for _, p in ipairs(mv.pts) do
+                    if p.src ~= "shell" then
+                        local m = p.mkey and p.mf and hb.mo[p.mkey]
+                        local pt = m and (m.t0 + (p.mf - m.f0) / m.rate) or p.t
+                        if pt >= h.t0 - GRAZE_NEAR and pt <= h.t1 + GRAZE_NEAR then n = n + p.n end
+                    end
+                end
+                return n
+            end
+            for i, h in ipairs(reach) do
+                if h.b and not h.near then
+                    local mine = nil
+                    for j, o in ipairs(reach) do
+                        if j ~= i and o.b == h.b and not o.near
+                            and (o.first - h.last >= GRAZE_GAP or h.first - o.last >= GRAZE_GAP) then
+                            mine = mine or taken(h)
+                            local theirs = taken(o)
+                            if theirs >= GRAZE_MIN and mine * GRAZE_SHARE < theirs then
+                                h.graze = true
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
         for _, h in ipairs(reach) do
             h.id, h.sp = h.b, speed
             if h.near and h.b then close[h.b] = true end
-            if not h.near then
+            if h.graze then
+                h.info, h.n, h.reach = true, 1, nil -- it brushes me, the strike is another moment: a faint mark
+            elseif not h.near then
                 if h.b then stuck[h.b] = now end
             elseif not (stuck[h.b] and now - stuck[h.b] <= STICK_TIME) then
                 h.info, h.n, h.reach = true, 1, nil -- passes close by: a faint mark

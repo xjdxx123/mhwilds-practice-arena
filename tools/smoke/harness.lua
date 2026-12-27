@@ -1080,12 +1080,21 @@ do
     -- move 20 ("jab") strikes on its right in animation 970 and on its left in animation 971
     local jab_ball = ball(700950, function() return vec(st.mot == 971 and -4 or 4, 1.0, 3) end)
     local attack_balls = { sweep_ball, lunge_ball, stab_ball, snap_ball, jab_ball }
+    -- move 53 ("belly"): the monster rears up - its hitbox, live from then on, brushes whoever stands
+    -- at (0, 0, 3) -, holds it high, and slams it down on that spot. (Move 54 does the same with
+    -- the hitbox off in between: two attacks. Move 55, animation 996, comes down a sixth of a
+    -- second after the brush.)
+    attack_balls[6] = ball(700960, function()
+        if st.frame <= 40 then return vec(0, 1.0, 4.3) end
+        if st.frame < (st.mot == 996 and 51 or 80) then return vec(0, 6.0, 4.3) end
+        return vec(0, 1.0, 3)
+    end)
     local hurtbox = { get_Enabled = function() return true end,
         get_UserData = function() return user_data("app.col_user_data.ShapeParamEm0156") end }
     function char:get_RequestSetCollider()
         return {
             getRequestSetGroupsCount = function() return 1 end,
-            getNumRequestSetsFromIndex = function() return 6 end,
+            getNumRequestSetsFromIndex = function() return 7 end,
             getNumCollidablesFromIndex = function() return 1 end,
             getCollidableFromIndex = function(_, g, set) return set == 0 and hurtbox or attack_balls[set] end,
             getRequestSetUserDataFromIndex = function(_, g, set)
@@ -1168,6 +1177,10 @@ do
             end
             if st.idx == 20 and (st.mot == 970 or st.mot == 971) and st.frame >= 10 and st.frame <= 20 then
                 activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 10 and 1 or 0, 0, 105 })
+            end
+            if ((st.idx == 53 or st.idx == 55) and st.frame >= 30 and st.frame <= 100)
+                or (st.idx == 54 and ((st.frame >= 30 and st.frame <= 40) or (st.frame >= 80 and st.frame <= 100))) then
+                activate["Boolean,UInt32,UInt32"].pre({ 0, switcher, st.frame == 30 and 1 or 0, 0, 106 })
             end
             moves.update(f)
         end
@@ -1329,7 +1342,7 @@ do
     assert(sweep and sweep.hb and #sweep.pts == 0, "the sweep must be learned from its hitboxes alone")
     local hbmod = require("practice_arena.hitbox")
     local hbs = hbmod.stats
-    assert(hbs.attack == 5 and hbs.collidables == 6 and hbs.found_by["set user data"] == 5,
+    assert(hbs.attack == 6 and hbs.collidables == 7 and hbs.found_by["set user data"] == 6,
         "the attack hitboxes must be recognised through their request sets")
     assert(moves.hooks.activate == "watching" and hbmod.hooked == 4, "all four activateAttack overloads must be hooked")
     assert(hbs.activate["id"].calls == 21 and hbs.live_max == 1 and hbs.unknown_requests == 21,
@@ -2683,11 +2696,11 @@ do
         -- an enraged monster plays its animations faster: the stretch comes sooner by the clock
         st.step = 2
         start(7, 100); tick(40)
-        start(34, 840); tick(5)
+        start(34, 840); tick(8)
         v = moves.view
-        -- (20 frames to go: a third of a second at the usual speed; the reader is still catching up
-        -- with the new speed, and already says a fifth)
-        assert(count(v, "cue") == 1 and v.hits[1].at - clock > 0.15 and v.hits[1].at - clock < 0.25,
+        -- (14 frames to go: a quarter of a second at the usual speed, an eighth at this one; the
+        -- reader does not go by an animation's first steps, is catching up, and says a sixth)
+        assert(count(v, "cue") == 1 and v.hits[1].at - clock > 0.11 and v.hits[1].at - clock < 0.2,
             "a faster animation: " .. tostring(v.hits[1] and v.hits[1].at - clock))
         st.step = 1
         start(7, 100); tick(40)
@@ -3229,6 +3242,163 @@ do
         assert(next(moves.books["EM0099_00_0"].tele) == nil and next(moves.books["EM0099_00_0"].moves) == nil,
             "forgetting a monster forgets what announces what")
         logs[#logs + 1] = "harness: projectiles by where I stand ok"
+    end)()
+    -- Two things that made cues come early (2026-12-27). (In a function of its own, as above.)
+    ;(function()
+        local book = moves.books["EM0099_00_0"]
+        local function cues(view)                     -- the marks of the running move's recording: the cues, and the faint ones
+            local on, faint = {}, {}
+            for _, h in ipairs(view.hits) do
+                if not h.chained and (h.b or (h.id and h.id.dur and h.id.t and not h.id.n)) then
+                    if h.reach and not h.info then on[#on + 1] = h elseif h.info then faint[#faint + 1] = h end
+                end
+            end
+            return on, faint
+        end
+        -- 1. A monster that rears up before it slams down has its hitboxes on from the rearing: the
+        -- recording has them brush me then, a second before the slam. The hits I took say which of
+        -- the two moments is the strike.
+        names[53] = "cEm0099ActBelly"
+        hpos = vec(0, 0, 3)
+        start(7, 100); tick(200)
+        start(53, 995); tick(110)
+        start(7, 100); tick(200)
+        local belly = book.moves["2/53"]
+        assert(belly and belly.hbs and #belly.hbs == 1 and #belly.hbs[1].bursts == 1 and #belly.pts == 0,
+            "the belly slam, learned by watching: one stretch of live hitboxes")
+        start(53, 995); tick(6)
+        local on, faint = cues(moves.view)
+        assert(#on == 2 and math.abs((on[1].at - clock) - 24 / 60) < 0.05 and math.abs((on[2].at - clock) - 74 / 60) < 0.06,
+            "nothing is known of where it hits: the brush and the slam are both cues: " .. #on)
+        -- hit by the slam, time and again - never by the brush
+        for run = 1, 5 do
+            tick(79); touch_by(attack_balls[6]); tick(1)
+            start(7, 100); tick(200)
+            start(53, 995); tick(6)
+            on, faint = cues(moves.view)
+            if run < 5 then
+                assert(#on == 2, "hit by the slam " .. run .. " time(s): too little to go by: " .. #on)
+            end
+        end
+        local slam = belly.pts[1]
+        assert(#belly.pts == 1 and slam.n == 5 and slam.src == "body", "five hits, all at the slam: " .. tostring(slam and slam.n))
+        assert(#on == 1 and math.abs((on[1].at - clock) - 74 / 60) < 0.06 and #faint >= 1
+            and math.abs((faint[1].at - clock) - 24 / 60) < 0.05,
+            "the hits I took are all at the slam: the brush is shown faintly, the slam is the cue: " .. #on .. " " .. #faint)
+        local due = moves.lane_state({ s = 0, e = 0.5 }, moves.view.hits, clock)
+        assert(due == false, "and nothing tells me to act at the brush")
+        -- (a projectile that hit me around the rearing is no hit of the monster's body)
+        belly.pts[2] = { t = 0.55, n = 5, src = "shell" }
+        tick(1)
+        on = cues(moves.view)
+        assert(#on == 1, "a projectile's hit does not count: " .. #on)
+        belly.pts[2] = nil
+        -- hit by the brush once: one in six is no longer next to nothing
+        tick(26); touch_by(attack_balls[6]); tick(1)
+        start(7, 100); tick(200)
+        start(53, 995); tick(6)
+        on = cues(moves.view)
+        assert(#belly.pts == 2 and #on == 2, "hit at the rearing too, once in six: a cue again: " .. #on .. " " .. #belly.pts)
+        belly.pts[2].n = 0
+        tick(1)
+        on = cues(moves.view)
+        assert(#on == 1, "(and not without that hit)")
+        tick(120)
+        start(7, 100); tick(200)
+        -- two attacks of one move - the hitbox is off in between - are not a brush and a strike:
+        -- that I am hit by the second only may be because I dodge the first
+        names[54], names[55] = "cEm0099ActTwice", "cEm0099ActQuick"
+        start(54, 995); tick(110)
+        for _ = 1, 5 do
+            start(7, 100); tick(200)
+            start(54, 995); tick(85); touch_by(attack_balls[6]); tick(1)
+        end
+        start(7, 100); tick(200)
+        local twice = book.moves["2/54"]
+        start(54, 995); tick(6)
+        on = cues(moves.view)
+        local seen = {}
+        for i, h in ipairs(on) do seen[i] = string.format("%.2f+%.2f", h.at - clock, h.dur or 0) end
+        assert(#twice.hbs[1].bursts == 2 and twice.pts[1].n == 5 and #on == 2,
+            "two attacks, hit by the second only: both are cues: " .. table.concat(seen, " ") .. " of " .. #twice.hbs[1].bursts
+            .. " recordings " .. #twice.hbs)
+        tick(120)
+        start(7, 100); tick(200)
+        -- nor are two moments a sixth of a second apart
+        start(55, 996); tick(110)
+        for _ = 1, 5 do
+            start(7, 100); tick(200)
+            start(55, 996); tick(60); touch_by(attack_balls[6]); tick(1)
+        end
+        start(7, 100); tick(200)
+        local quick = book.moves["2/55"]
+        start(55, 996); tick(6)
+        on = cues(moves.view)
+        assert(#quick.hbs[1].bursts == 1 and quick.pts[1].n == 5 and #on == 2 and on[2].at - (on[1].at + on[1].dur) < 0.3,
+            "a brush and a strike a sixth of a second apart: too close to tell: " .. #on)
+        tick(120)
+        start(7, 100); tick(200)
+
+        -- 2. How fast an animation plays is not read from its first steps - they skip frames - and
+        -- one step that jumps counts for twice the speed at most.
+        local shells = require("practice_arena.shells")
+        names[52] = "cEm0099ActPurr"
+        local function struck()                       -- hit by something that is not the monster's body
+            local hit = hit_from(em_obj)
+            local base = hit.call
+            hit.call = function(self, n)
+                if n == "get_AttackCollidable" then return { __addr = 700998, get_address = function(o) return o.__addr end } end
+                return base(self, n)
+            end
+            h_touch.pre({ 0, hunter, hit }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit })
+            tick(1)
+        end
+        for _ = 1, 2 do
+            start(7, 100); tick(200)
+            start(52, 990); tick(40); struck()
+        end
+        local purr = book.moves["2/52"].pts[1]
+        assert(purr.n == 2 and purr.mkey == "1:990" and math.abs(purr.mf - 40.5) < 1, "a hit at frame 40 of its animation: "
+            .. tostring(purr.n) .. " " .. tostring(purr.mkey) .. " " .. tostring(purr.mf) .. " of " .. #book.moves["2/52"].pts)
+        start(7, 100); tick(200)
+        start(52, 990); tick(1)
+        st.frame = st.frame + 5; tick(1)              -- (in the game: 4.8 frames in the second step, 2.7 in the third)
+        st.frame = st.frame + 1.5; tick(1)
+        local function eta_of_purr()
+            for _, h in ipairs(moves.view.hits) do
+                if h.id == purr then return h.at - clock end
+            end
+            return nil
+        end
+        local eta = eta_of_purr()
+        assert(eta and math.abs(eta - (purr.mf - st.frame) / 60) < 0.02,
+            "the first steps of an animation skip frames - its speed is not read from them: " .. tostring(eta))
+        tick(2)
+        eta = eta_of_purr()
+        assert(eta and math.abs(eta - (purr.mf - st.frame) / 60) < 0.02, "nor a moment later: " .. tostring(eta))
+        st.frame = st.frame + 6; tick(1)              -- (one step that jumps: seven frames in a sixtieth of a second)
+        tick(2)
+        eta = eta_of_purr()
+        assert(eta and eta > (purr.mf - st.frame) / 100 and eta < (purr.mf - st.frame) / 80,
+            "one step that jumps counts for twice the speed at most: " .. tostring(eta))
+        tick(19); struck()
+        start(7, 100); tick(200)
+        -- ... and it is measured afresh with each animation
+        -- (what this animation usually runs at has taken note of the run with the jumps)
+        local usual = book.rates["1:990"]
+        st.step = 2
+        start(7, 100); tick(6)                        -- (ends two steps into a stretch that is being summed up)
+        st.step = 1
+        start(52, 990); tick(4)
+        eta = eta_of_purr()
+        assert(usual > 60 and eta and math.abs(eta - (purr.mf - st.frame) / usual) < 0.02,
+            "what was summed up in the animation before does not count: " .. tostring(eta) .. " at " .. tostring(usual))
+        tick(36); struck()
+        start(7, 100); tick(200)
+        hpos = vec(0, 0, 0)
+        tick(12)
+        logs[#logs + 1] = "harness: cues that came early ok"
     end)()
 
     -- a dead monster is dropped
