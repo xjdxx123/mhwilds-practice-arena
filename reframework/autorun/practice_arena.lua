@@ -89,8 +89,9 @@ local function load_config()
     cfg.move_hitbox = flag(saved.move_hitbox, true)
     -- projectiles that are announced (lightning): a cue only when the strike will be where I stand
     cfg.move_shell_place = flag(saved.move_shell_place, true)
-    -- experiment: hits the reader has not learned, from the game's own animation data (hit_table.lua)
-    cfg.move_table = flag(saved.move_table, false)
+    -- the game's own animation data (hit_table.lua): the row for hitboxes and projectiles, hits the
+    -- reader has not learned, and what cannot be. On unless switched off since 0.1.2.
+    cfg.move_table = flag(saved.move_table, true)
     cfg.move_check = flag(saved.move_check, true)
     -- write every fight down for playing it back outside the game (trace.lua). Off unless asked for:
     -- it is of use to whoever works on the timing logic, and costs about half a megabyte a minute
@@ -1027,7 +1028,7 @@ local function draw_moves()
         cfg.move_hitbox == true)
     set_cfg("move_hitbox", changed, v)
     changed, v = imgui.checkbox(
-        "Experiment: the game's own animation data - a row for when attack hitboxes are on (purple) and projectiles come (cyan)",
+        "The game's own animation data: a row for when attack hitboxes are on (purple) and projectiles come (cyan)",
         cfg.move_table == true)
     set_cfg("move_table", changed, v)
     if cfg.move_table == true then imgui.text("Game data: " .. hit_table.status_text()) end

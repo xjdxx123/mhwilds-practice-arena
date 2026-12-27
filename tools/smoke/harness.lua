@@ -983,6 +983,8 @@ do
     -- (the tests below reach into the reader and change what it knows by hand: a recording of
     -- that could not be played back. The fight that is recorded comes at the end.)
     require("practice_arena.trace").stop("harness: the move reader tests begin")
+    -- (the game's own animation data has tests of its own further down: off until then)
+    moves.use_table = false
     local clock = 500.0
     util.clock = function() return clock end
 
@@ -4212,16 +4214,23 @@ do
     sdk.find_type_definition, sdk.create_instance, json.load_file = real_find, real_create, real_load
     hit_table.state, hit_table.job = {}, nil
 
-    -- the box in the menu: an experiment, off unless asked for
+    -- the box in the menu: on unless it was switched off
     local moves = require("practice_arena.moves")
     for _ = 1, 130 do run(cb.update) end
-    assert(moves.use_table == false and next(hit_table.state) == nil,
-        "the hit table is not used unless asked for, and none is made")
-    local real_checkbox, set = imgui.checkbox, true
+    assert(moves.use_table == true, "with nothing saved the game's data is used")
+    local real_checkbox, set = imgui.checkbox, false
     imgui.checkbox = function(label, v)
-        if label:find("^Experiment: the game's own animation data") and set ~= nil then return true, set end
+        if label:find("^The game's own animation data: a row") and set ~= nil then return true, set end
         return real_checkbox(label, v)
     end
+    run(cb.ui)
+    set = nil
+    hit_table.state, hit_table.job = {}, nil
+    for _ = 1, 130 do run(cb.update) end
+    assert(moves.use_table == false and next(hit_table.state) == nil
+        and saved_tables["PracticeArena/config.json"].move_table == false,
+        "switched off: the hit table is not used, none is made, and the choice is stored")
+    set = true
     run(cb.ui)
     set = nil
     for _ = 1, 130 do run(cb.update) end
