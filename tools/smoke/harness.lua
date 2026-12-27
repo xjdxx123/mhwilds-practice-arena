@@ -827,8 +827,12 @@ do
     assert(not moved2 and x2 == cx and z2 == cz, "a point inside must stay")
     -- the monsters of the first in-game test appeared at their own start points, far outside
     assert(not bounds.inside(b, -367.97, 170.36) and bounds.inside(b, -266.66, 176.63))
-    -- a slope next to the flat floor (south-west of the middle) now counts as arena
-    assert(bounds.inside(b, -340.0, 110.0), "the slope in the south-west must be inside the outline")
+    -- The line is drawn around the ground monsters have fought on (tools/make_bounds_from_fights.py):
+    -- a slope south-west of the middle, which the terrain scan called floor and where no monster
+    -- ever went, is outside it; ground to the north, where they do fight, is inside; so is not
+    -- the spot in the east where monsters only waited for the fight
+    assert(not bounds.inside(b, -340.0, 110.0) and bounds.inside(b, -290.0, 195.0) and not bounds.inside(b, -190.0, 143.0),
+        "the outline is of where monsters fight")
 
     -- from a grid of cells to an outline: an L-shaped room with a pillar in it, plus a stray cell
     local n = 12
@@ -4495,6 +4499,111 @@ do
     assert(stored and stored.no_faint == true and stored.no_faint_anywhere == false,
         "both boxes must be stored: " .. tostring(stored and stored.no_faint_anywhere))
     logs[#logs + 1] = "harness: no fainting outside practice mode ok"
+end
+
+-- Out of the arena for a moment too long: the hunter is put back in its middle.
+do
+    local flatten = require("practice_arena.flatten")
+    local bounds = require("practice_arena.bounds")
+    local player = require("practice_arena.player")
+    local enemy = require("practice_arena.enemy")
+    local spawn = require("practice_arena.spawn")
+    local scan = require("practice_arena.scan")
+    local util = require("practice_arena.util")
+    local real = { pos = player.position, bosses = enemy.bosses, place = spawn.place_hunter, ctx = scan.context,
+        clock = util.clock, checkbox = imgui.checkbox }
+    local b = bounds.get("ST401")
+    local cx, cz = b.center.x, b.center.z
+    local at, now, placed, monsters = { x = cx, y = 7.5, z = cz }, 700.0, {}, {}
+    player.position = function() return at end
+    enemy.bosses = function() return monsters end
+    spawn.place_hunter = function(pos)
+        placed[#placed + 1] = pos
+        at = { x = pos.x, y = pos.y, z = pos.z }
+        return true
+    end
+    scan.context = function() return { stage_name = "ST401" } end
+    util.clock = function() return now end
+    local function pass(seconds)                      -- game updates, sixty a second
+        for _ = 1, math.floor(seconds * 60 + 0.5) do
+            now = now + 1 / 60
+            run(cb.update)
+        end
+    end
+    -- a point east of the arena, so many metres outside its line
+    local function east(metres)
+        local x = cx
+        while bounds.inside(b, x, cz) do x = x + 0.5 end
+        while bounds.edge_distance(b, x, cz) < metres do x = x + 0.25 end
+        return { x = x, y = 7.5, z = cz }
+    end
+    assert(not flatten.active, "practice mode must be off here")
+    at = east(30)
+    pass(3)
+    assert(#placed == 0, "not in practice mode: the hunter is left where they are")
+    assert(not flatten.apply(7.5, 300).refused and flatten.active)
+    at = { x = cx, y = 7.5, z = cz }
+    pass(3)
+    assert(#placed == 0, "in the arena: nothing")
+    at = east(4)
+    pass(3)
+    assert(#placed == 0, "four metres outside the line: a step out is no leaving")
+    at = east(20)
+    pass(1.2)
+    assert(#placed == 0, "twenty metres outside for a second: not yet")
+    at = { x = cx, y = 7.5, z = cz }
+    pass(0.3)
+    at = east(20)
+    pass(1.2)
+    assert(#placed == 0, "in again and out again: the time starts anew")
+    pass(0.6)
+    assert(#placed == 1 and placed[1].x == cx and placed[1].z == cz and math.abs(placed[1].y - (flatten.top_y + 0.05)) < 1e-6,
+        "outside for a second and a half: back in the middle of the arena, on the floor: " .. #placed)
+    pass(3)
+    assert(#placed == 1, "and that is that")
+    -- shown on the screen for a moment
+    now = now - 3
+    draw.log = {}
+    run(cb.frame)
+    local told = false
+    for _, d in ipairs(draw.log) do
+        if d.t == "RETURNED TO THE ARENA" then told = true end
+    end
+    assert(told, "the screen says that I was brought back")
+    now = now + 3.5
+    draw.log = {}
+    run(cb.frame)
+    for _, d in ipairs(draw.log) do assert(d.t ~= "RETURNED TO THE ARENA", "three seconds later it says so no more") end
+    draw.log = nil
+    -- the monster stands in the middle: eight metres from it
+    monsters = { { dead = false, pos = { x = cx + 1, y = 7.5, z = cz } }, { dead = true, pos = { x = cx, y = 7.5, z = cz } } }
+    at = east(20)
+    pass(1.8)
+    local d = placed[2] and math.sqrt((placed[2].x - (cx + 1)) ^ 2 + (placed[2].z - cz) ^ 2)
+    assert(#placed == 2 and math.abs(d - 8) < 0.01 and placed[2].x < cx and bounds.inside(b, placed[2].x, placed[2].z),
+        "the monster is in the middle: eight metres from it, on the side of the middle: " .. tostring(d))
+    monsters = {}
+    -- switched off in the menu: left alone; and on again
+    local function box(to)
+        imgui.checkbox = function(label, v)
+            if label:find("^Bring me back to the middle") then return true, to end
+            return false, v
+        end
+        run(cb.ui)
+        imgui.checkbox = real.checkbox
+    end
+    box(false)
+    at = east(20)
+    pass(3)
+    assert(#placed == 2, "switched off: the hunter may go where they like")
+    box(true)
+    pass(1.8)
+    assert(#placed == 3, "switched on again")
+    for _ = 1, 130 do run(cb.update) end
+    assert(saved_tables["PracticeArena/config.json"].auto_return == true, "the choice is stored")
+    assert(flatten.restore() >= 0 and not flatten.active)
+    player.position, enemy.bosses, spawn.place_hunter, scan.context, util.clock = real.pos, real.bosses, real.place, real.ctx, real.clock
+    logs[#logs + 1] = "harness: back to the middle of the arena ok"
 end
 
 -- The probe of the motion tracks (research): it reads objects nobody has seen yet - their fields,

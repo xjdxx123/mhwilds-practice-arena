@@ -100,6 +100,8 @@ local function load_config()
     -- research: read what the game keeps about a monster's animations (tracks.lua; nothing uses it yet)
     cfg.track_probe = flag(saved.track_probe, false)
     cfg.show_bounds = flag(saved.show_bounds, true)
+    -- out of the arena for a moment too long: back to its middle (see back.check)
+    cfg.auto_return = flag(saved.auto_return, true)
     cfg.enter_key = saved.enter_key or VK_F8
     cfg.auto_spawn = flag(saved.auto_spawn, false)
     cfg.spawn_build = flag(saved.spawn_build, true)
@@ -206,6 +208,46 @@ local function collect_all()
 end
 
 local spawn_monster, selected_monster -- defined further down
+
+-- Leaving the arena. Outside the orange line the monster's AI does not work, and the practice
+-- floor goes on for hundreds of metres. When the hunter has been more than DIST metres outside
+-- the line for AFTER seconds they are put back in the middle of the arena, facing as they did -
+-- CLEAR metres from the monster when that is where it stands. (Not at once and not at the line:
+-- a roll or a counter at the edge carries the hunter out and in again.)
+local back = { DIST = 5, AFTER = 1.5, CLEAR = 8, since = nil, note_till = 0, count = 0 }
+
+function back.check(now, stage)
+    if not (cfg.auto_return and flatten.active) then
+        back.since = nil
+        return
+    end
+    local pos = player.position()
+    local b = pos and bounds.get(stage)
+    local out = b and not bounds.inside(b, pos.x, pos.z) and bounds.edge_distance(b, pos.x, pos.z) or 0
+    if out <= back.DIST then
+        back.since = nil
+        return
+    end
+    back.since = back.since or now
+    if now - back.since < back.AFTER then return end
+    back.since = nil
+    local x, z = b.center.x, b.center.z
+    for _, boss in ipairs(enemy.bosses()) do
+        local p = not boss.dead and boss.pos
+        if p then
+            local dx, dz = x - p.x, z - p.z
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d < back.CLEAR then
+                if d < 0.1 then dx, dz, d = 1, 0, 1 end
+                x, z = bounds.clamp(b, p.x + dx / d * back.CLEAR, p.z + dz / d * back.CLEAR, 2)
+            end
+        end
+    end
+    util.log(string.format("auto return: %.0f m outside the arena - back to its middle (%.0f, %.0f)", out, x, z))
+    if util.try("auto return", spawn.place_hunter, { x = x, y = flatten.top_y + 0.05, z = z }) ~= nil then
+        back.note_till, back.count = now + 3, back.count + 1
+    end
+end
 
 -- (Re)draws the orange line for the stage's current outline.
 local function draw_edge_line()
@@ -581,6 +623,10 @@ local function game_update()
     trace.update(cfg.record == true)
     moves.update(frame)
     run_jobs()
+    if frame % 6 == 0 then
+        local ok, err = pcall(back.check, util.clock(), snap.ctx and snap.ctx.stage_name)
+        if not ok then util.log("ERROR auto return: " .. tostring(err)) end
+    end
     scan.trail_update()
     if flatten.active and frame % 30 == 0 then
         pcall(flatten.sweep)
@@ -779,6 +825,10 @@ local function draw_practice()
         end)
     end
     if snap.outside then imgui.text("YOU ARE OUTSIDE the arena's floor - the monster's AI does not work out here.") end
+    changed, v = imgui.checkbox("Bring me back to the middle when I leave the arena (5 m outside the orange line for 1.5 s)",
+        cfg.auto_return == true)
+    set_cfg("auto_return", changed, v)
+    if back.count > 0 then imgui.text("Brought back " .. back.count .. " time(s) in this session.") end
     if imgui.button("Use custom grid floor") then
         defer("custom floor", function()
             visual.use_custom = true
@@ -1135,6 +1185,16 @@ local function draw_outside_note()
     draw.text("OUTSIDE THE ARENA FLOOR  -  the monster's AI does not work here", x, y, 0xFF2060FF)
 end
 
+-- Shown for a few seconds after the hunter was brought back into the arena.
+local function draw_back_note()
+    if util.clock() >= back.note_till then return end
+    local w = 1920
+    pcall(function() w = imgui.get_display_size().x end)
+    local x, y = w / 2 - 150, 150
+    draw.filled_rect(x - 14, y - 8, 330, 36, 0xD0000000)
+    draw.text("RETURNED TO THE ARENA", x, y, 0xFF40C8FF)
+end
+
 -- Shown on screen for a few seconds after a killing hit was caught, so that
 -- a "death" is noticed even though the fight goes on.
 local function draw_faint_note()
@@ -1167,6 +1227,7 @@ if not load_error then
         util.flush_log(false)
         pcall(draw_faint_note)
         pcall(draw_outside_note)
+        pcall(draw_back_note)
         pcall(moves.draw)
     end)
 

@@ -1198,11 +1198,9 @@ function M.request(em_id, opts)
     return rep
 end
 
--- Moves a monster that already exists (same technique as lifting
+-- Moves a character that already exists (same technique as lifting
 -- characters onto the plane: transform + character controller warp).
-local function place_boss(boss, pos)
-    local go = boss.info:get_Object()
-    if not go then error("monster has no game object") end
+local function place_object(go, pos)
     local cc = go:call("getComponent(System.Type)", sdk.typeof("via.physics.CharacterController"))
     local tr = go:call("get_Transform")
     if not cc then
@@ -1224,6 +1222,19 @@ local function place_boss(boss, pos)
     util.method("via.Transform", "set_Position(via.vec3)"):call(tr, v3(pos.x, pos.y, pos.z))
     if cc then cc:call("warp") end
     return cc ~= nil
+end
+
+local function place_boss(boss, pos)
+    local go = boss.info:get_Object()
+    if not go then error("monster has no game object") end
+    return place_object(go, pos)
+end
+
+-- Puts the hunter somewhere else. Which way they face stays as it is.
+function M.place_hunter(pos)
+    local go = player.game_object()
+    if not go then error("no hunter") end
+    return place_object(go, pos)
 end
 
 -- A point `dist` metres in front of the hunter, at height `y` (or the
