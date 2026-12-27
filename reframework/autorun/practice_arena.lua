@@ -7,7 +7,7 @@
 local TITLE = "Practice Arena (dev)"
 
 local util, player, enemy, scan, scene, typedump, collide, flatten, visual, spawn, revive, moves, bounds, area, trace, shells
-local tracks
+local tracks, hit_table
 local load_error
 
 do
@@ -29,6 +29,7 @@ do
         trace = require("practice_arena.trace")
         shells = require("practice_arena.shells")
         tracks = require("practice_arena.tracks")
+        hit_table = require("practice_arena.hit_table")
     end)
     if not ok then
         load_error = tostring(err)
@@ -566,6 +567,11 @@ local function game_update()
     moves.use_hitbox = cfg.move_hitbox == true
     moves.use_table = cfg.move_table == true
     moves.use_shells = cfg.move_shell_place == true
+    -- a large monster without a hit table gets one made, a few animations per update
+    if cfg.move_table == true and cfg.move_reader == true then
+        local ok, made = pcall(hit_table.step, frame, enemy.characters)
+        if ok and made then moves.table_ready(made) end
+    end
     moves.show_check = cfg.move_check == true
     moves.set_preset(cfg.move_preset, (cfg.move_leads[cfg.move_preset] or 100) / 1000)
     shells.enabled = cfg.move_shells == true and cfg.move_reader == true
@@ -974,6 +980,7 @@ local function draw_moves()
         "Experiment: hits I have not learned, from the game's own animation data (purple marks)",
         cfg.move_table == true)
     set_cfg("move_table", changed, v)
+    if cfg.move_table == true then imgui.text("Game data: " .. hit_table.status_text()) end
     changed, v = imgui.checkbox("Learn my own evasive moves and time each of them (per weapon)", cfg.move_auto == true)
     set_cfg("move_auto", changed, v)
     imgui.text("Until one of my moves is learned, this answer is used:")

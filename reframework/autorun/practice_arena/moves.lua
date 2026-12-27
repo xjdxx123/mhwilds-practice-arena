@@ -2630,6 +2630,14 @@ local function animation_known(mv, mkey)
     return false
 end
 
+-- The table of monster `enum` has just been made (hit_table.step): it is read again when it is
+-- next needed.
+function M.table_ready(enum)
+    if M.tap then M.tap.ctl("table " .. tostring(enum)) end
+    local book = M.books[enum]
+    if book then book.table = nil end
+end
+
 -- Hits the game itself tells of: the animation that is playing switches attack hitboxes on from
 -- one of its frames to another, and that is known from its first frame on - for an animation
 -- the reader has never seen as well as for one it has.

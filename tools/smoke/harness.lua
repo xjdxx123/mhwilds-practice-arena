@@ -2631,13 +2631,19 @@ do
         -- A recorded fight with the table: the recorder writes down that it is used and keeps the
         -- table with the recording (the playback outside the game must come to the same numbers).
         local trace = require("practice_arena.trace")
-        saved_tables[TABLE] = deep_copy(the_table)
+        saved_tables[TABLE] = nil
         moves.save_all()
         json.load_file = function(path) return deep_copy(saved_tables[path]) end
         trace.start()
         assert(trace.active and moves.tap, "the recorder did not start: " .. tostring(trace.state))
         start(7, 100); tick(30)
         moves.use_table = true
+        start(34, 840); tick(20)
+        assert(#moves.view.hits == 0, "the monster has no table yet: nothing")
+        -- its table is made while the fight goes on (hit_table.step): the reader is told
+        saved_tables[TABLE] = deep_copy(the_table)
+        moves.table_ready("EM0099_00_0")
+        start(7, 100); tick(100)
         start(34, 840); tick(120)                     -- a cue of the table, and nothing comes
         start(7, 100); tick(200)
         start(35, 850); tick(25); touch()             -- a cue of the table, and it comes
@@ -2648,17 +2654,19 @@ do
         trace.stop("harness: the hit table")
         moves.use_table = false
         json.load_file = real_load2
-        assert(saved_tables[TRACE_DIR .. id .. "_b1_hit_table_EM0099_00_0.json"],
-            "the table the reader read is kept with the recording")
-        local told = false
+        assert(saved_tables[TRACE_DIR .. id .. "_b1_hit_table_EM0099_00_0.json"] == nil
+            and saved_tables[TRACE_DIR .. id .. "_b2_hit_table_EM0099_00_0.json"],
+            "the table the reader read - the second time it asked - is kept with the recording")
+        local told, ready = false, false
         for path, t in pairs(saved_tables) do
             if path:sub(1, #TRACE_DIR + #id + 2) == TRACE_DIR .. id .. "_c" then
                 for _, e in ipairs(t.frames) do
                     if type(e) == "table" and e.k == "cfg" and e.use_table == true then told = true end
+                    if type(e) == "table" and e.k == "ctl" and e.what == "table EM0099_00_0" then ready = true end
                 end
             end
         end
-        assert(told, "the recording says that the table was switched on")
+        assert(told and ready, "the recording says that the table was switched on, and when it was there")
         saved_tables[TABLE] = nil
         logs[#logs + 1] = "harness: hit table in the move reader ok"
     end)()
@@ -2972,13 +2980,182 @@ do
     got = hit_table.load("EM0077_00_0", tap)
     assert(got and got["2:27"][1][2] == 42 and #read == 1 and #told == 1 and told[1] == "hit_table_EM0077_00_0.json",
         "next time the table itself is read, and nothing else")
-    json.load_file = real_load
     saved_tables["PracticeArena/hit_table_EM0077_00_0.json"] = nil
+
+    -- Making a table from the game (hit_table.step): a large monster that has no table gets one,
+    -- a few animations per game update.
+    local util = require("practice_arena.util")
+    local real_find, real_create = sdk.find_type_definition, sdk.create_instance
+    local function enum_type(name, pairs_of)
+        local t = real_find(name)
+        function t:get_fields()
+            local out = {}
+            for i, pair in ipairs(pairs_of) do
+                out[i] = { get_name = function() return pair[1] end, is_static = function() return true end,
+                    get_data = function() return pair[2] end }
+            end
+            return out
+        end
+        return t
+    end
+    local enums = {
+        ["via.motion.SequenceCategory"] = enum_type("via.motion.SequenceCategory", { { "Game", 1 }, { "VFX", 4 } }),
+        ["via.timeline.PropertyType"] = enum_type("via.timeline.PropertyType", { { "Bool", 1 }, { "F32", 5 }, { "U32", 9 } }),
+    }
+    sdk.find_type_definition = function(name) return enums[name] or real_find(name) end
+    -- the animations of this monster: bank 2 has number 24 (an attack), 187 (two ranges), 300 (no
+    -- attack track), 301 (an attack track whose keys are flags, not numbers) and 302 (one whose
+    -- keys the game says are not valid); bank 9 has number 5, whose range is written longer than
+    -- the animation is
+    local ANIMS = {
+        ["2:24"] = { length = 31, keys = { { 16, 16, 0 }, { 31, 1, 0 } } },
+        ["2:187"] = { length = 360, keys = { { 94, 31, 3 }, { 124, 1, 3 }, { 168, 58, 15 }, { 225, 1, 15 } } },
+        ["2:300"] = { length = 50 },
+        ["2:301"] = { length = 50, keys = { { 5, 9, 1 } }, ptype = 1 },
+        ["2:302"] = { length = 50, keys = { { 5, 9, 1 } }, invalid = true },
+        ["9:5"] = { length = 42, keys = { { 0, 61, 7 }, { 60, 1, 7 } } },
+    }
+    local asked, made_objects = {}, 0
+    local function key_set()
+        local o = { valid = false, ptype = 0, keys = {} }
+        function o:add_ref() return self end
+        function o:call(n, i)
+            if n == "get_IsValid" then return self.valid end
+            if n == "get_PropertyType" then return self.ptype end
+            if n == "get_KeyCount" then return #self.keys end
+            if n == "getFrame" then return self.keys[i + 1][1] end
+            if n == "getWidth" then return self.keys[i + 1][2] end
+            if n == "getUIntValue" then return self.keys[i + 1][3] end
+            error("no such method: " .. n)
+        end
+        return o
+    end
+    local function info()
+        local o = { cur = nil }
+        function o:add_ref() return self end
+        function o:call(n, a, b, c)
+            local anim = ANIMS[self.cur]
+            if n == "getTracksCount" then
+                assert(a == 1, "the tracks of the Game category")
+                return 2
+            end
+            if n == "getTracksNameHash" then return (b == 1 and anim.keys) and hit_table.hash_name(A) or 111 end
+            if n == "getSequencePropertyKeyTblByNameHash" then
+                assert(a == hit_table.hash_name(A) and b == hit_table.hash_name("_RequestSetID") and c.keys,
+                    "the keys of the request set of the attack track")
+                c.valid, c.ptype, c.keys = not anim.invalid, anim.ptype or 9, anim.keys
+                return true
+            end
+            if n == "get_MotionEndFrame" then return anim.length end
+            error("no such method: " .. n)
+        end
+        return o
+    end
+    sdk.create_instance = function(name)
+        if name == "via.motion.MotionInfo" then
+            made_objects = made_objects + 1
+            return info()
+        end
+        if name == "via.timeline.ClipKeyDataSet" then
+            made_objects = made_objects + 1
+            return key_set()
+        end
+        return real_create(name)
+    end
+    local world = { enum = "EM0088_00_0", here = true, throws = false, nothing = false }
+    local char = { get_MotionComponent = function()
+        return { call = function(_, sig, bank, id, out)
+            assert(sig == "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)", "asked the way the type dump says")
+            if world.throws then error("the game does not like this") end
+            asked[bank .. ":" .. id] = (asked[bank .. ":" .. id] or 0) + 1
+            if world.nothing or not ANIMS[bank .. ":" .. id] then return false end
+            out.cur = bank .. ":" .. id
+            return true
+        end }
+    end }
+    local function characters()
+        return world.here and { { char = char, id_name = world.enum, dead = false } } or {}
+    end
+    local files_now = {}
+    json.load_file = function(path) return deep_copy(files_now[path]) end
+    hit_table.state, hit_table.job = {}, nil
+    local frame, finished = 0, nil
+    local function steps(n)
+        for _ = 1, n do
+            frame = frame + 1
+            local done = hit_table.step(frame, characters)
+            if done then finished = done end
+        end
+    end
+    steps(59)
+    assert(hit_table.job == nil and made_objects == 0, "a look for monsters without a table once a second, not every update")
+    steps(1)
+    assert(hit_table.job and hit_table.job.enum == "EM0088_00_0" and made_objects == 2
+        and hit_table.status_text():find("making the table of EM0088_00_0 (bank 1 of 22", 1, true),
+        "a monster without a table: one is being made: " .. hit_table.status_text())
+    steps(1)
+    local n_asked = 0
+    for _ in pairs(asked) do n_asked = n_asked + 1 end
+    assert(n_asked == 16 and asked["0:0"] and asked["0:15"] and not asked["0:16"], "sixteen animations per update: " .. n_asked)
+    steps(400)
+    local file = saved_tables["PracticeArena/hit_table_EM0088_00_0.json"]
+    assert(finished == "EM0088_00_0" and hit_table.job == nil and hit_table.state["EM0088_00_0"] == "made" and file,
+        "the table is finished, and the caller is told: " .. tostring(finished))
+    assert(file.version == 1 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 6,
+        "three of its six animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
+    assert(#file.anims["2:24"] == 1 and file.anims["2:24"][1][1] == 16 and file.anims["2:24"][1][2] == 31
+        and file.anims["2:24"][1][3] == 0 and #file.anims["2:187"] == 2 and file.anims["2:187"][2][1] == 168
+        and file.anims["2:187"][2][3] == 15 and file.anims["9:5"][1][2] == 42 and file.anims["2:300"] == nil
+        and file.anims["2:301"] == nil and file.anims["2:302"] == nil,
+        "its ranges, as the table made from the probe's list has them")
+    assert(hit_table.parse(file)["2:187"][1][2] == 125, "and it reads as a table")
+    for key, times in pairs(asked) do assert(times == 1, "every animation is asked for once: " .. key) end
+    assert(asked["0:149"] and not asked["0:150"] and asked["2:602"] and not asked["2:603"] and asked["9:305"]
+        and not asked["9:306"] and asked["51:149"] and not asked["52:0"],
+        "an empty bank is left after 150 numbers, a bank after 300 numbers in a row with nothing")
+    check_json(file, "hit_table.json")
+    assert(hit_table.status_text() == "1 table(s) made in this session", hit_table.status_text())
+    -- a monster that has a table is left alone
+    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 1, anims = {} }
+    world.enum, finished, asked = "EM0077_00_0", nil, {}
+    steps(120)
+    assert(hit_table.state["EM0077_00_0"] == "there" and hit_table.job == nil and next(asked) == nil, "it has one: nothing is asked")
+    -- the monster goes away while its table is being made: another time, from the start
+    world.enum = "EM0066_00_0"
+    steps(60 - frame % 60)
+    steps(5)
+    assert(hit_table.job and hit_table.job.enum == "EM0066_00_0" and hit_table.job.asked == 80, "a third monster: under way")
+    world.here = false
+    steps(60 - frame % 60)
+    assert(hit_table.job == nil and hit_table.state["EM0066_00_0"] == nil, "it is gone: the work is dropped")
+    world.here = true
+    steps(60)
+    assert(hit_table.job and hit_table.job.asked <= 16, "it is back: from the start")
+    steps(400)
+    assert(finished == "EM0066_00_0" and saved_tables["PracticeArena/hit_table_EM0066_00_0.json"].n == 3, "and finished")
+    -- a game that will not be asked: given up, not tried again
+    world.enum, world.throws, finished = "EM0055_00_0", true, nil
+    steps(60 - frame % 60)
+    steps(1)
+    assert(hit_table.job == nil and hit_table.state["EM0055_00_0"]:find("^failed: ") and finished == nil
+        and hit_table.status_text():find("no table for EM0055_00_0 failed", 1, true), "given up: " .. hit_table.status_text())
+    world.throws = false
+    steps(180)
+    assert(hit_table.job == nil and saved_tables["PracticeArena/hit_table_EM0055_00_0.json"] == nil, "and not tried again")
+    -- a game that answers for no animation at all: no table is written
+    world.enum, world.nothing = "EM0044_00_0", true
+    steps(60 - frame % 60)
+    steps(400)
+    assert(hit_table.state["EM0044_00_0"] == "failed: the game answered for no animation"
+        and saved_tables["PracticeArena/hit_table_EM0044_00_0.json"] == nil, "nothing answered: no table")
+    sdk.find_type_definition, sdk.create_instance, json.load_file = real_find, real_create, real_load
+    hit_table.state, hit_table.job = {}, nil
 
     -- the box in the menu: an experiment, off unless asked for
     local moves = require("practice_arena.moves")
-    run(cb.update)
-    assert(moves.use_table == false, "the hit table is not used unless asked for")
+    for _ = 1, 130 do run(cb.update) end
+    assert(moves.use_table == false and next(hit_table.state) == nil,
+        "the hit table is not used unless asked for, and none is made")
     local real_checkbox, set = imgui.checkbox, true
     imgui.checkbox = function(label, v)
         if label:find("^Experiment: hits I have not learned") and set ~= nil then return true, set end
@@ -2989,6 +3166,18 @@ do
     for _ = 1, 130 do run(cb.update) end
     assert(moves.use_table == true and saved_tables["PracticeArena/config.json"].move_table == true,
         "ticked in the menu, the reader uses the table, and the choice is stored")
+    assert(next(hit_table.state) ~= nil, "and the script looks for monsters without a table")
+    -- a table that has just been made: the reader is told, and reads it when it next needs it
+    local real_step, real_ready, told = hit_table.step, moves.table_ready, nil
+    hit_table.step = function() return "EM0033_00_0" end
+    moves.table_ready = function(enum) told = enum end
+    run(cb.update)
+    hit_table.step, moves.table_ready = real_step, real_ready
+    assert(told == "EM0033_00_0", "a finished table is handed on to the reader: " .. tostring(told))
+    moves.books["EM0033_00_0"] = { table = false }
+    moves.table_ready("EM0033_00_0")
+    assert(moves.books["EM0033_00_0"].table == nil, "the reader forgets that there was none")
+    moves.books["EM0033_00_0"] = nil
     set = false
     run(cb.ui)
     imgui.checkbox = real_checkbox

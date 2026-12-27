@@ -405,6 +405,8 @@ function R.apply(t)
             moves.forget()
         elseif t.what == "forget_answers" then
             moves.forget_answers()
+        elseif tostring(t.what):sub(1, 6) == "table " then
+            moves.table_ready(t.what:sub(7))
         else
             error("unknown action in the recording: " .. tostring(t.what))
         end
