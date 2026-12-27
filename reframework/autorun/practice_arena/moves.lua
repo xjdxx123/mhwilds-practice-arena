@@ -57,7 +57,11 @@ local row = {
     SHOT_DUR = 0.3,          -- how long a projectile is taken to last until that has been seen (s)
     MAX_SHOTS = 12,          -- projectiles remembered per animation
     TICK_TOL = 8,            -- (frames) the game's "a projectile is made here" this close to one that was watched is that one
+    WATCH_KEEP = 4,          -- of how many plays of an animation it is remembered how far they went
+    WATCH_MIN = 2,           -- an animation watched this often past a frame, with no projectile there, makes none there
+    UNSHOT_TOL = 10,         -- (frames) a learned projectile hit this close to a watched projectile is that one's
     tab = nil, shots = nil,
+    book = nil,              -- while a timeline is being built: what is known of that monster
 }
 local TOL_FRAMES = 10     -- hits of one move closer than this are one hit point
 local TOL_SECONDS = 0.18
@@ -584,7 +588,8 @@ local function book_for(enum)
     -- rates: animation ("bank:id") -> the frames a second it usually plays at on this monster
     -- tele: kind of shell without a hitbox -> the strike it announces (see watch_shells)
     -- shots: animation -> the projectiles it has been seen to make (see note_shot)
-    b = { monster = enum, moves = {}, rates = {}, tele = {}, shots = {}, dirty = false, hb_dirty = false }
+    -- watched: animation -> how far (frame) its last plays went while projectiles were followed
+    b = { monster = enum, moves = {}, rates = {}, tele = {}, shots = {}, watched = {}, dirty = false, hb_dirty = false }
     local saved = util.load_json("moves_" .. enum .. ".json")
     if M.tap then M.tap.loaded("moves_" .. enum .. ".json", saved) end
     if type(saved) == "table" and type(saved.shots) == "table" then
@@ -598,6 +603,17 @@ local function book_for(enum)
                     end
                 end
                 if #out > 0 then b.shots[key] = out end
+            end
+        end
+    end
+    if type(saved) == "table" and type(saved.watched) == "table" then
+        for key, list in pairs(saved.watched) do
+            if type(key) == "string" and type(list) == "table" then
+                local out = {}
+                for _, f in ipairs(list) do
+                    if tonumber(f) and #out < row.WATCH_KEEP then out[#out + 1] = tonumber(f) end
+                end
+                if #out > 0 then b.watched[key] = out end
             end
         end
     end
@@ -638,7 +654,8 @@ local function book_for(enum)
                                 n = tonumber(p.n) or 1, dur = tonumber(p.dur),
                                 src = (p.src == "body" or p.src == "shell") and p.src or nil,
                                 kind = type(p.kind) == "string" and p.kind or nil,
-                                seen = tonumber(p.seen), miss = tonumber(p.miss), fa = tonumber(p.fa) }
+                                seen = tonumber(p.seen), miss = tonumber(p.miss), fa = tonumber(p.fa),
+                                unseen = p.unseen == true or nil }
                         end
                     end
                 end
@@ -725,7 +742,8 @@ local function moves_file(b)
             aim = mv.aim, gk = mv.gk, gb = mv.gb }
     end
     return { version = 2, monster = b.monster, moves = out, rates = next(b.rates) and b.rates or nil,
-        tele = next(b.tele) and b.tele or nil, shots = next(b.shots) and b.shots or nil }
+        tele = next(b.tele) and b.tele or nil, shots = next(b.shots) and b.shots or nil,
+        watched = next(b.watched) and b.watched or nil }
 end
 
 local function hitboxes_file(b)
@@ -813,7 +831,7 @@ function M.forget()
     local enum = focus and focus.enum
     for name, b in pairs(M.books) do
         if enum == nil or name == enum then
-            b.moves, b.tele, b.told, b.shots = {}, {}, nil, {}
+            b.moves, b.tele, b.told, b.shots, b.watched = {}, {}, nil, {}, {}
             b.dirty, b.hb_dirty = true, true
             save_book(b)
         end
@@ -1222,6 +1240,7 @@ local function read_motion(tr, now)
             elseif df < 0 then
                 tr.m_loop = true -- it started over: its frames say nothing about its speed
                 tr.r_df, tr.r_dt = nil, nil
+                row.note_play(tr, mkey, tr.frame)
             end
         end
     else
@@ -1230,6 +1249,7 @@ local function read_motion(tr, now)
         -- that just ended says nothing about this one: what it ran at is remembered per animation,
         -- and the new one starts from what it usually runs at.
         local book = book_for(tr.enum)
+        row.note_play(tr, tr.mkey, tr.frame)
         if tr.mkey and tr.frame and tr.m_t0 and tr.last_t and not tr.m_loop then
             local dt, df = tr.last_t - tr.m_t0, tr.frame - tr.m_f0
             local r = (dt >= RATE_MIN_TIME and df > 0) and df / dt or 0
@@ -1245,6 +1265,47 @@ local function read_motion(tr, now)
         if book.rates[mkey] then tr.rate = book.rates[mkey] end
     end
     tr.mkey, tr.frame, tr.last_t = mkey, f, now
+end
+
+-- An animation of the monster has played as far as `frame` while its projectiles were being
+-- followed (tr.shells: one of them has been seen in this fight): noted, for the last few plays
+-- (book.watched). A learned projectile hit at a frame the animation has gone past twice and more
+-- without ever making a projectile there was chance (see row.unshot).
+function row.note_play(tr, key, frame)
+    if not (M.use_shells and tr.shells and key and frame) then return end
+    local book = M.books[tr.enum]
+    if not book then return end
+    local list = book.watched[key]
+    if not list then
+        list = {}
+        book.watched[key] = list
+    end
+    list[#list + 1] = math.floor(frame + 0.5)
+    if #list > row.WATCH_KEEP then table.remove(list, 1) end
+    book.dirty = true
+end
+
+-- Has the animation of learned projectile hit `p` been watched past its frame often enough, and
+-- does it make no projectile there? (The projectiles of an animation: book.shots. One that was
+-- there a single time is the very lightning that happened to land in it - what an animation
+-- makes, it makes every time.) Not said of a hit that came from something the watching does not
+-- see (p.unseen: see learn).
+function row.unshot(book, p)
+    local plays = not p.unseen and book.watched[p.mkey] or nil
+    if not plays then return false end
+    local n = 0
+    for _, f in ipairs(plays) do
+        if f >= p.mf + row.SHOT_TOL then n = n + 1 end
+    end
+    if n < row.WATCH_MIN then return false end
+    local rate = book.rates[p.mkey] or 60
+    for _, sh in ipairs(book.shots[p.mkey] or NONE) do
+        if not sh.p and sh.n >= 2 and p.mf >= sh.f - row.UNSHOT_TOL
+            and p.mf <= sh.f + (sh.d or row.SHOT_DUR) * rate + row.UNSHOT_TOL then
+            return false
+        end
+    end
+    return true
 end
 
 -- Where the monster stands and which way it faces (for its own frame of reference).
@@ -1549,6 +1610,9 @@ local function learn(tr, ev)
         found.kind = hit_by.name
         book.dirty = true
     end
+    -- hit by a projectile while this monster's projectiles are followed, and it was none of
+    -- those: there are projectiles the watching does not see - this hit is not judged by it
+    if ev.body == false and tr.shells then found.unseen = (hit_by == nil) or nil end
     if found.miss then found.miss = nil end -- (it does come: see add_move_hits)
     if found.fa then found.fa = nil end
     tr.bumped[found] = true
@@ -2557,6 +2621,9 @@ local function add_move_hits(mv, tr, elapsed, start_in, hl, weight, chained, hit
             -- it was up as a cue, its moment came and nothing touched me (see audit_close) - too
             -- often for the few times it has hit: once for a hit taken two or three times
             if (p.fa or 0) * WOLF_WEIGHT > p.n then hide = true end
+            -- its animation was watched past that frame, twice and more, and never made a
+            -- projectile there: the lightning that hit me then had been called by another move
+            if not hide and p.mkey and row.book and row.unshot(row.book, p) then hide = true end
         end
         if not hide and others and p.mkey then
             -- a hit learned in the OTHER animation of this move (its left hand, say): not in this run
@@ -2792,13 +2859,19 @@ local function watch_shells(live, now)
             end
             if e then
                 e.last = now
+                -- A projectile that outlives the animation that made it is live in the next one, from
+                -- its start: noted for that one too (a beam fired at the end of one animation hits
+                -- me in the first frames of the next).
+                if e.shot and not e.marker and tr.mkey and e.anim ~= tr.mkey then
+                    e.anim, e.shot2, e.shot2_t = tr.mkey, row.note_shot(book_for(tr.enum), tr, e), now
+                end
             else
                 -- (where it is: of a shell without a hitbox the place itself, else its first hitbox)
                 e = { id = sh.id, name = tostring(sh.name), first = now, last = now, marker = sh.sets == "p",
                     x = first[1], y = first[2], z = first[3] }
                 ws.by[sh.id] = e
                 ws.list[#ws.list + 1] = e
-                e.shot = row.note_shot(book_for(tr.enum), tr, e)
+                e.shot, e.anim = row.note_shot(book_for(tr.enum), tr, e), tr.mkey
                 if not e.marker then
                     -- a hitbox. Was it announced: by a shell without one that appeared a moment ago
                     -- at this very place?
@@ -2856,6 +2929,11 @@ local function watch_shells(live, now)
                     if e.shot and not e.marker then -- how long a projectile of this animation lasts
                         local sh, d = e.shot, e.last - e.first
                         sh.d = round(sh.d and (sh.d + (d - sh.d) / math.min(sh.n, 8)) or d, 2)
+                        sh = e.shot2 -- (and how long it goes on in the animation after that one)
+                        if sh then
+                            d = e.last - e.shot2_t
+                            sh.d = round(sh.d and (sh.d + (d - sh.d) / math.min(sh.n, 8)) or d, 2)
+                        end
                     end
                     if e.by then -- an announced strike has ended: how long it lasted
                         local t = book_for(tr.enum).tele[e.by.name]
@@ -2962,8 +3040,9 @@ local function build_view(now)
     end
     local hits = {}
     local strikes = announced(tr, now)
+    row.book = book_for(tr.enum)
     row.tab = (M.use_table and tr.mkey) and table_of(tr) or nil
-    row.shots = row.tab and book_for(tr.enum).shots or nil
+    row.shots = row.tab and row.book.shots or nil
     add_move_hits(mv, tr, elapsed, 0, hl, 99, false, hits, now)
     for _, a in ipairs(strikes) do
         hits[#hits + 1] = { at = now + a.eta, n = 2, dur = a.dur, shell = true, id = a.e, mv = mv, info = (not a.on) or nil }
@@ -2986,7 +3065,7 @@ local function build_view(now)
     -- the row of the game's own data on the screen (see draw): what is known about the animation
     -- that plays - "on": it switches attack hitboxes on; "none": it does not; "unknown"
     local tab = row.tab
-    row.tab, row.shots = nil, nil
+    row.tab, row.shots, row.book = nil, nil, nil
     local table_row = tab and ((tab.anims[tr.mkey] and "on") or (tab.len[tr.mkey] and "none") or "unknown") or nil
     table.sort(hits, function(a, b) return a.at < b.at end)
     M.view = {

@@ -2960,6 +2960,7 @@ do
         start(7, 100); tick(200)
         start(46, 930); tick(20)
         assert(#marks(moves.view, "learned") == 0, "once, for a hit taken twice: it is not shown any more")
+        assert(next(book.watched) == nil, "while no projectile of the monster has been followed, no play of an animation counts as watched")
 
         -- a volley nobody has seen: a shell without a hitbox, and a second later a ball at its place
         hpos = vec(30, 0, 30)
@@ -3411,8 +3412,22 @@ do
     -- next, and the projectiles an animation makes. (In a function of its own, as above.)
     ;(function()
         local shells = require("practice_arena.shells")
-        local real_take, real_load4 = shells.take, json.load_file
-        local live_now = {}
+        local real_take, real_load4, real_note4 = shells.take, json.load_file, shells.note_hit
+        local live_now, hit_shell = {}, nil
+        shells.note_hit = function(_, ev) ev.shell = hit_shell end
+        local function shell_hit(id)                  -- the hunter is hit by a projectile (that shell, or one nobody follows)
+            hit_shell = id
+            local hit = hit_from(em_obj)
+            local base = hit.call
+            hit.call = function(self, n)
+                if n == "get_AttackCollidable" then return { __addr = 700998, get_address = function(o) return o.__addr end } end
+                return base(self, n)
+            end
+            h_touch.pre({ 0, hunter, hit }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit })
+            tick(1)
+            hit_shell = nil
+        end
         shells.take = function()
             local ids, out = {}, {}
             for id in pairs(live_now) do ids[#ids + 1] = id end
@@ -3552,6 +3567,103 @@ do
         assert(#seen == 2 and seen[2].n == 2 and math.abs(seen[2].f - 44.5) < 2, "seen again: the same projectile: " .. seen[2].n
             .. " " .. tostring(seen[2].f))
         start(7, 100); tick(200)
+        -- A learned projectile hit at a frame its animation has been watched past, twice and more,
+        -- without it ever making a projectile there, was chance: lightning that another move had
+        -- called. First the real thing: hit by the beam itself - a cue from then on
+        local function learned(view)
+            local out = {}
+            for _, h in ipairs(view.hits) do
+                if h.shell and not h.band and h.id and h.id.src == "shell" then out[#out + 1] = h end
+            end
+            return out
+        end
+        for _ = 1, 2 do
+            start(56, 997); tick(30)
+            strike()
+            tick(38); beam(4); tick(1); shell_hit(4); tick(16); live_now[4] = nil; tick(12)
+            start(7, 100); tick(200)
+        end
+        local ray = nil
+        for _, p in ipairs(book.moves["2/56"].pts) do
+            if p.src == "shell" and math.abs(p.mf - 46) < 4 then ray = p end
+        end
+        assert(ray and ray.n == 2 and ray.kind == "Em0099_Shell#RAY" and ray.unseen == nil and seen[2].n >= 4,
+            "hit by the beam twice: " .. tostring(ray and ray.n) .. " " .. tostring(seen[2].n))
+        assert(book.watched["1:998"] and #book.watched["1:998"] == 4 and book.watched["1:998"][4] > 60,
+            "how far the last plays of the animation went, while its projectiles were followed: "
+            .. tostring(book.watched["1:998"] and #book.watched["1:998"]))
+        start(56, 997); tick(30)
+        strike()
+        tick(6)
+        assert(#learned(moves.view) == 1 and learned(moves.view)[1].id == ray, "the beam's hit is a cue: the animation makes a beam there")
+        -- lightning that happens to land early in the strike, once: a projectile was there that one time
+        tick(2); live_now[5] = { name = "Em0099_Shell#BOLT2", sets = "15y", shapes = { { 0, 0, 3, 2.0 } } }
+        tick(1); shell_hit(5); tick(16); live_now[5] = nil; tick(60)
+        start(7, 100); tick(200)
+        local stray = nil
+        for _, p in ipairs(book.moves["2/56"].pts) do
+            if p.src == "shell" and p.mf < 30 then stray = p end
+        end
+        assert(stray and stray.n == 1 and stray.kind == "Em0099_Shell#BOLT2" and stray.unseen == nil, "a stray bolt hit me early in the strike")
+        stray.n = 2 -- (as if it had happened twice in all the fights)
+        start(56, 997); tick(30)
+        strike()
+        tick(2)
+        assert(#learned(moves.view) == 1 and learned(moves.view)[1].id == ray,
+            "the animation went past that frame often, and makes no projectile there: the stray hit is no cue: " .. #learned(moves.view))
+        -- ... unless it came from something the watching does not see: that is not judged
+        stray.unseen = true
+        tick(1)
+        assert(#learned(moves.view) == 2, "a hit by a projectile nobody follows is left as it is: " .. #learned(moves.view))
+        stray.unseen = nil
+        -- ... or the animation has not been watched that far twice
+        local kept = book.watched["1:998"]
+        book.watched["1:998"] = { 9, 80 }
+        tick(1)
+        assert(#learned(moves.view) == 2, "watched past that frame once only: not judged")
+        book.watched["1:998"] = kept
+        -- ... and a projectile seen there twice is what the animation makes
+        local once = nil
+        for _, sh in ipairs(book.shots["1:998"]) do
+            if sh.k == "Em0099_Shell#BOLT2" then once = sh end
+        end
+        assert(once and once.n == 1, "the stray bolt was noted for the animation, once")
+        once.n = 2
+        tick(1)
+        assert(#learned(moves.view) == 2, "seen there twice: the animation makes it")
+        once.n = 1
+        -- (a sign - a shell without a hitbox - at that frame is no projectile)
+        local sign_f, sign_n = seen[1].f, seen[1].n
+        seen[1].f, seen[1].n = stray.mf, 2
+        tick(1)
+        assert(seen[1].p == true and #learned(moves.view) == 1, "a sign there is no projectile: " .. #learned(moves.view))
+        seen[1].f, seen[1].n = sign_f, sign_n
+        -- a hit by something that is none of the projectiles being followed marks the hit so
+        tick(1); shell_hit(nil)
+        assert(stray.unseen == true and stray.n == 3, "hit there by something nobody follows: " .. tostring(stray.unseen))
+        tick(80)
+        start(7, 100); tick(200)
+        -- A projectile that outlives its animation is one of the next animation as well, from its start
+        start(56, 997); tick(24); beam(6); tick(6)
+        strike()
+        tick(12); live_now[6] = nil; tick(60)
+        start(7, 100); tick(200)
+        local carried = nil
+        for _, sh in ipairs(book.shots["1:998"]) do
+            if sh.k == "Em0099_Shell#RAY" and sh.f < 12 then carried = sh end
+        end
+        local made = book.shots["1:997"] and book.shots["1:997"][1]
+        assert(made and made.k == "Em0099_Shell#RAY" and math.abs(made.f - 25) < 2 and math.abs(made.d - 0.3) < 0.05
+            and carried and math.abs(carried.f - 7) < 2 and carried.n == 1 and math.abs(carried.d - 0.2) < 0.05,
+            "a beam made in the wind-up and still there when the strike begins: noted for both: "
+            .. tostring(made and made.f) .. " " .. tostring(carried and carried.f) .. " " .. tostring(carried and carried.d))
+        -- (an animation that starts over has played, too)
+        start(57, 999); tick(37)
+        st.frame = 0
+        tick(3)
+        local loops = book.watched["1:999"]
+        assert(loops and loops[#loops] == 37, "an animation that starts over: how far it went: " .. tostring(loops and loops[#loops]))
+        start(7, 100); tick(200)
         -- (with the game's data switched off there is no row, and nothing of this)
         moves.use_table = false
         start(56, 997); tick(6)
@@ -3563,10 +3675,12 @@ do
         -- kept with the moves, and read again
         moves.save_all()
         local file = saved_tables["PracticeArena/moves_EM0099_00_0.json"]
-        assert(file.shots and #file.shots["1:998"] == 2 and file.shots["1:998"][2].k == "Em0099_Shell#RAY", "saved with the moves")
+        assert(file.shots and #file.shots["1:998"] == 4 and file.shots["1:998"][2].k == "Em0099_Shell#RAY"
+            and file.watched and #file.watched["1:998"] == 4, "saved with the moves")
         local copy = deep_copy(file)
-        copy.shots["1:998"][3] = { f = "x" }
+        copy.shots["1:998"][5] = { f = "x" }
         copy.shots["1:9"] = "x"
+        copy.watched["1:998"][5], copy.watched["1:9"] = 99, "x"
         json.load_file = function(path)
             if path == "PracticeArena/moves_EM0099_00_0.json" then return deep_copy(copy) end
             if path == "PracticeArena/hit_table_EM0099_00_0.json" then return deep_copy(my_table) end
@@ -3575,11 +3689,18 @@ do
         moves.books["EM0099_00_0"] = nil
         start(7, 100); tick(5)
         book = moves.books["EM0099_00_0"]
-        assert(book.shots["1:998"] and #book.shots["1:998"] == 2 and book.shots["1:998"][1].p == true
+        assert(book.shots["1:998"] and #book.shots["1:998"] == 4 and book.shots["1:998"][1].p == true
             and book.shots["1:998"][2].d and book.shots["1:9"] == nil, "and read back")
+        local again
+        for _, p in ipairs(book.moves["2/56"].pts) do
+            if p.src == "shell" and p.mf < 30 then again = p end
+        end
+        assert(#book.watched["1:998"] == 4 and book.watched["1:9"] == nil and again and again.unseen == true,
+            "with how far the animations were watched, and which hit is not judged by that")
         moves.forget()
-        assert(next(moves.books["EM0099_00_0"].shots) == nil, "forgetting a monster forgets what its animations shoot")
-        json.load_file, shells.take = real_load4, real_take
+        assert(next(moves.books["EM0099_00_0"].shots) == nil and next(moves.books["EM0099_00_0"].watched) == nil,
+            "forgetting a monster forgets what its animations shoot")
+        json.load_file, shells.take, shells.note_hit = real_load4, real_take, real_note4
         moves.use_table = false
         hpos = vec(0, 0, 0)
         tick(12)
