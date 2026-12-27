@@ -60,6 +60,8 @@ local row = {
     WATCH_KEEP = 4,          -- of how many plays of an animation it is remembered how far they went
     WATCH_MIN = 2,           -- an animation watched this often past a frame, with no projectile there, makes none there
     UNSHOT_TOL = 10,         -- (frames) a learned projectile hit this close to a watched projectile is that one's
+    LIVE_TOL = 4,            -- (frames) two watched stretches of live hitboxes this close together are one
+    MAX_LIVE = 6,            -- watched stretches remembered per animation
     tab = nil, shots = nil,
     book = nil,              -- while a timeline is being built: what is known of that monster
 }
@@ -589,7 +591,9 @@ local function book_for(enum)
     -- tele: kind of shell without a hitbox -> the strike it announces (see watch_shells)
     -- shots: animation -> the projectiles it has been seen to make (see note_shot)
     -- watched: animation -> how far (frame) its last plays went while projectiles were followed
-    b = { monster = enum, moves = {}, rates = {}, tele = {}, shots = {}, watched = {}, dirty = false, hb_dirty = false }
+    -- live: animation -> the stretches (frames) in which its attack hitboxes were seen live (row.watch_live)
+    b = { monster = enum, moves = {}, rates = {}, tele = {}, shots = {}, watched = {}, live = {}, dirty = false,
+        hb_dirty = false }
     local saved = util.load_json("moves_" .. enum .. ".json")
     if M.tap then M.tap.loaded("moves_" .. enum .. ".json", saved) end
     if type(saved) == "table" and type(saved.shots) == "table" then
@@ -603,6 +607,18 @@ local function book_for(enum)
                     end
                 end
                 if #out > 0 then b.shots[key] = out end
+            end
+        end
+    end
+    if type(saved) == "table" and type(saved.live) == "table" then
+        for key, list in pairs(saved.live) do
+            if type(key) == "string" and type(list) == "table" then
+                local out = {}
+                for _, st in ipairs(list) do
+                    local f1, f2 = type(st) == "table" and tonumber(st[1]) or nil, type(st) == "table" and tonumber(st[2]) or nil
+                    if f1 and f2 and f2 >= f1 and #out < row.MAX_LIVE then out[#out + 1] = { f1, f2 } end
+                end
+                if #out > 0 then b.live[key] = out end
             end
         end
     end
@@ -729,6 +745,26 @@ local function book_for(enum)
         if mv.gk == nil and mv.gb == nil and mv.seed_k then mv.gk, mv.gb = mv.seed_k, mv.seed_b end
         mv.seed_k, mv.seed_b = nil, nil
     end
+    -- what the recordings have of when hitboxes were live in which animation (see row.watch_live)
+    for _, mv in pairs(b.moves) do
+        for _, hb in ipairs(mv.hbs or NONE) do
+            local run = nil
+            for _, smp in ipairs(hb.samples) do
+                if run and (smp.b ~= run.b or smp.mkey ~= run.key or not smp.mf or smp.mf < run.f2) then
+                    row.note_live(b, run)
+                    run = nil
+                end
+                if smp.mkey and smp.mf then
+                    if run then
+                        run.f2 = smp.mf
+                    else
+                        run = { key = smp.mkey, f1 = smp.mf, f2 = smp.mf, b = smp.b }
+                    end
+                end
+            end
+            if run then row.note_live(b, run) end
+        end
+    end
     M.books[enum] = b
     return b
 end
@@ -743,7 +779,7 @@ local function moves_file(b)
     end
     return { version = 2, monster = b.monster, moves = out, rates = next(b.rates) and b.rates or nil,
         tele = next(b.tele) and b.tele or nil, shots = next(b.shots) and b.shots or nil,
-        watched = next(b.watched) and b.watched or nil }
+        watched = next(b.watched) and b.watched or nil, live = next(b.live) and b.live or nil }
 end
 
 local function hitboxes_file(b)
@@ -831,7 +867,7 @@ function M.forget()
     local enum = focus and focus.enum
     for name, b in pairs(M.books) do
         if enum == nil or name == enum then
-            b.moves, b.tele, b.told, b.shots, b.watched = {}, {}, nil, {}, {}
+            b.moves, b.tele, b.told, b.shots, b.watched, b.live, b.merged = {}, {}, nil, {}, {}, {}, nil
             b.dirty, b.hb_dirty = true, true
             save_book(b)
         end
@@ -1267,6 +1303,95 @@ local function read_motion(tr, now)
     tr.mkey, tr.frame, tr.last_t = mkey, f, now
 end
 
+-- In which frames of which animation attack hitboxes are live, by watching (book.live). The hit
+-- table does not have it all: of two attack tracks in one animation the game's data hands out
+-- the first (Uth Duna and Arkveld, 2026-12-27: one live update in twenty was in a stretch the
+-- table did not have - and a learned hit there was ruled out for it); for the animations of some
+-- banks there is nothing to ask for. What was seen live is as good: a stretch of the table and a
+-- watched one are one list (row.ranges). run: { key = animation, f1, f2 = first and last frame }.
+function row.note_live(book, run)
+    local f1, f2 = math.floor(run.f1), math.ceil(run.f2)
+    local list = book.live[run.key]
+    if not list then
+        list = {}
+        book.live[run.key] = list
+    end
+    local hit = nil
+    for _, st in ipairs(list) do
+        if f1 <= st[2] + row.LIVE_TOL and f2 >= st[1] - row.LIVE_TOL then
+            hit = st
+            break
+        end
+    end
+    if hit then
+        if f1 >= hit[1] and f2 <= hit[2] then return end -- (known)
+        hit[1], hit[2] = math.min(hit[1], f1), math.max(hit[2], f2)
+        -- (grown into its neighbour: one stretch)
+        table.sort(list, function(a, b) return a[1] < b[1] end)
+        for i = #list, 2, -1 do
+            if list[i][1] <= list[i - 1][2] + row.LIVE_TOL then
+                list[i - 1][2] = math.max(list[i - 1][2], list[i][2])
+                table.remove(list, i)
+            end
+        end
+    elseif #list < row.MAX_LIVE then
+        list[#list + 1] = { f1, f2 }
+    else
+        return
+    end
+    book.dirty, book.merged = true, nil
+end
+
+-- Once per game update per monster: are any of its attack hitboxes live right now?
+function row.watch_live(tr, live)
+    local run = tr.live_run
+    if run and (not live or run.key ~= tr.mkey or not tr.frame or tr.frame < run.f2) then
+        local book = M.books[tr.enum]
+        if book then row.note_live(book, run) end
+        run, tr.live_run = nil, nil
+    end
+    if live and tr.mkey and tr.frame then
+        if run then
+            run.f2 = tr.frame
+        else
+            tr.live_run = { key = tr.mkey, f1 = tr.frame, f2 = tr.frame }
+        end
+    end
+end
+
+-- The stretches in which animation `key` has attack hitboxes on ({ first frame, last frame }
+-- each, in order): those of the hit table and those that were watched, as one list - or nil.
+-- (While a timeline is being built: row.tab, row.book.)
+function row.ranges(key)
+    local tab, book = row.tab, row.book
+    local a = tab and tab.anims[key] or nil
+    local b = book and book.live[key] or nil
+    if not b then return a end
+    local c = book.merged
+    if not c or c.tab ~= tab then
+        c = { tab = tab, map = {} }
+        book.merged = c
+    end
+    local m = c.map[key]
+    if not m then
+        local all = {}
+        for _, r in ipairs(a or NONE) do all[#all + 1] = { r[1], r[2], r[3] } end
+        for _, r in ipairs(b) do all[#all + 1] = { r[1], r[2] } end
+        table.sort(all, function(x, y) return x[1] < y[1] end)
+        m = {}
+        for _, r in ipairs(all) do
+            local last = m[#m]
+            if last and r[1] <= last[2] then
+                last[2] = math.max(last[2], r[2])
+            else
+                m[#m + 1] = r
+            end
+        end
+        c.map[key] = m
+    end
+    return m
+end
+
 -- An animation of the monster has played as far as `frame` while its projectiles were being
 -- followed (tr.shells: one of them has been seen in this fight): noted, for the last few plays
 -- (book.watched). A learned projectile hit at a frame the animation has gone past twice and more
@@ -1354,10 +1479,12 @@ local function watch_hitboxes(tr, now)
     if not tr.hb_list or now - tr.hb_list.at > 30 then tr.hb_list = hitbox.collect(tr.char) end
     if #tr.hb_list.sets == 0 then
         if M.tap then M.tap.shapes(tr, nil) end
+        row.watch_live(tr, false)
         return
     end
     local shapes, ids = hitbox.active(tr.hb_list)
     if M.tap then M.tap.shapes(tr, shapes, ids) end
+    row.watch_live(tr, #shapes > 0)
     if #shapes == 0 then return end
     local last, fresh = rec.bursts[#rec.bursts], true
     if last and t - (last.t + last.dur) <= BURST_JOIN then
@@ -2158,7 +2285,7 @@ local function ruled_out(tr, tab, h, now)
         local first = tab.shells[tr.mkey]
         return not (first and first <= frame + TABLE_TOL)
     end
-    for _, r in ipairs(tab.anims[tr.mkey] or NONE) do
+    for _, r in ipairs(row.ranges(tr.mkey) or NONE) do
         if frame <= r[2] + TABLE_TOL and frame + (h.dur or 0) * tr.rate >= r[1] - TABLE_TOL then return false end
     end
     return true
@@ -2466,7 +2593,7 @@ function row.marks_ahead(hb, tr, chained, elapsed, start_in, eta_of, hits, now, 
         if o.k == playing then
             over = false
         elseif not over and not (seen and seen[o.k]) then
-            local ranges = row.tab and row.tab.anims[o.k] or nil
+            local ranges = row.tab and row.ranges(o.k) or nil
             if ranges or (row.shots and row.shots[o.k]) or (row.tab and row.tab.shells[o.k]) then
                 seen = seen or {}
                 seen[o.k] = true
@@ -2992,7 +3119,7 @@ end
 local function add_table_hits(tr, mv, hl, hits, now)
     if not M.use_table or not tr.mkey or not tr.frame then return false end
     local tab = table_of(tr)
-    local ranges = tab and tab.anims[tr.mkey]
+    local ranges = tab and row.ranges(tr.mkey)
     if not ranges then return false end
     local seen = animation_known(mv, tr.mkey)
     local known, added = #hits, false
@@ -3065,8 +3192,8 @@ local function build_view(now)
     -- the row of the game's own data on the screen (see draw): what is known about the animation
     -- that plays - "on": it switches attack hitboxes on; "none": it does not; "unknown"
     local tab = row.tab
+    local table_row = tab and ((row.ranges(tr.mkey) and "on") or (tab.len[tr.mkey] and "none") or "unknown") or nil
     row.tab, row.shots, row.book = nil, nil, nil
-    local table_row = tab and ((tab.anims[tr.mkey] and "on") or (tab.len[tr.mkey] and "none") or "unknown") or nil
     table.sort(hits, function(a, b) return a.at < b.at end)
     M.view = {
         monster = tr.label, name = mv.name or ("move " .. tr.key), key = tr.key,

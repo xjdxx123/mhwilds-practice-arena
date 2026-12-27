@@ -56,7 +56,7 @@
 local util = require("practice_arena.util")
 local M = {}
 
-M.VERSION = 3             -- what is made from the game
+M.VERSION = 4             -- what is made from the game
 M.OLDEST = 2              -- what can still be read (no blends), until a new one has been made
 M.ATTACK = "app.motion_track.AttackCollision_Em"
 M.SHELL = "app.motion_track.ShellCreate"
@@ -74,8 +74,11 @@ M.job = nil               -- the table that is being made: { enum, bank, id, ...
 local INFO_SIG = "getMotionInfo(System.UInt32, System.UInt32, via.motion.MotionInfo)"
 -- The animation banks that are tried, and how far: a bank is left once nothing was found in
 -- its first EMPTY numbers, or for GAP numbers in a row (Rey Dau: banks 0 to 6, 9 and 50, the
--- highest number 368).
-local BANKS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 50, 51 }
+-- highest number 368). Banks 0 to 39, 50 and 51 - and every bank that a blend names an animation
+-- of (version 4: Arkveld and Nu Udra strike with animations of bank 20, which was not tried:
+-- Arkveld's hitboxes were live in animations the table did not have for six updates in ten).
+local BANKS = { 50, 51 }
+for b = 39, 0, -1 do table.insert(BANKS, 1, b) end
 local EMPTY, GAP, MAX_ID = 150, 300, 3000
 local MAX_TRACKS, MAX_KEYS, MAX_KIDS = 64, 32, 16
 local GUARD = "hit_table_blends.json" -- (see blends_allowed)
@@ -348,7 +351,10 @@ local function new_job(enum)
     local game = enum_of("via.motion.SequenceCategory").Game
     if type(game) ~= "number" then error("no sequence category 'Game'") end
     local _, types = enum_of("via.timeline.PropertyType")
+    local banks, tried = {}, {}
+    for i, b in ipairs(BANKS) do banks[i], tried[b] = b, true end
     return { enum = enum, bank = 1, id = 0, miss = 0, found = false, asked = 0, listed = 0, anims = {}, n = 0,
+        banks = banks, tried = tried,
         shells = {}, len = {}, trees = {}, blends = 0, makes_shell = shell_hashes(), create = hash_name(M.SHELL),
         info = new_object("via.motion.MotionInfo"), keys = new_object("via.timeline.ClipKeyDataSet"),
         game = math.tointeger(game), types = types, track = hash_name(M.ATTACK), prop = hash_name("_RequestSetID") }
@@ -391,14 +397,17 @@ local function whole(v)
     return v and math.floor(v) or nil
 end
 
--- The animations the blend in job.info is made of: { "bank:id", ... }.
+-- The animations the blend in job.info is made of: { "bank:id", ... }, and the banks they are of.
 local function children(info, n)
-    local list = {}
+    local list, banks = {}, {}
     for i = 0, math.min(n, MAX_KIDS) - 1 do
         local bank, id = whole(number_of(info:call("getChildMotionBankID", i))), whole(number_of(info:call("getChildMotionID", i)))
-        if bank and id then list[#list + 1] = bank .. ":" .. id end
+        if bank and id then
+            list[#list + 1] = bank .. ":" .. id
+            banks[#banks + 1] = bank
+        end
     end
-    return list
+    return list, banks
 end
 
 local function read_blend(job, key, kids)
@@ -410,7 +419,7 @@ local function read_blend(job, key, kids)
             .. "(MotionInfo.getChildMotionBankID, getChildMotionID) - " .. job.enum .. " " .. key)
         util.flush_log(true)
     end
-    local ok, list = pcall(children, job.info, kids)
+    local ok, list, banks = pcall(children, job.info, kids)
     if first then
         M.blends = "ok"
         util.save_json(GUARD, { state = "ok" }, true)
@@ -423,6 +432,13 @@ local function read_blend(job, key, kids)
     if #list > 0 then
         job.trees[key] = list
         job.blends = job.blends + 1
+    end
+    -- a bank that is not being tried: it is, after the others
+    for _, b in ipairs(banks) do
+        if not job.tried[b] and b >= 0 and b < 100000 then
+            job.tried[b] = true
+            job.banks[#job.banks + 1] = b
+        end
     end
 end
 
@@ -471,7 +487,7 @@ local function work(job, char)
     local motion = motion_of(char)
     if not motion then return nil end
     for _ = 1, M.PER_UPDATE do
-        local bank = BANKS[job.bank]
+        local bank = job.banks[job.bank]
         if bank == nil then return true end
         local id = job.id
         job.asked = job.asked + 1
@@ -560,7 +576,7 @@ function M.status_text()
     local job = M.job
     if job then
         return string.format("making the table of %s (bank %d of %d, %d animations so far)", job.enum,
-            math.min(job.bank, #BANKS), #BANKS, job.listed)
+            math.min(job.bank, #job.banks), #job.banks, job.listed)
     end
     local made, failed = 0, nil
     for enum, st in pairs(M.state) do

@@ -2780,6 +2780,15 @@ do
         end
         assert(#bars == 1 and other == 0 and math.abs(bars[1].x - (1051 + 34 / 60 * 283.2)) < 6 and reds == 1,
             "a seen animation: the game's stretch in its row, the learned hit in mine: " .. #bars .. " " .. reds)
+        -- a stretch that was watched counts like one of the table: with hitboxes seen live from
+        -- frame 75 to 90, the hit at frame 81 is inside one
+        local b99 = moves.books["EM0099_00_0"]
+        b99.live["1:880"], b99.merged = { { 75, 90 } }, nil
+        tick(1)
+        assert(count(moves.view, "own") == 2, "a learned hit inside a watched stretch stands: " .. count(moves.view, "own"))
+        b99.live["1:880"], b99.merged = nil, nil
+        tick(1)
+        assert(count(moves.view, "own") == 1, "(and goes again without it)")
         -- the same move with another, shorter animation: the hit learned at 0.75 s lies after that
         -- animation has ended - what plays then is not known, the mark stands
         start(7, 100); tick(200)
@@ -3440,8 +3449,10 @@ do
         end
         -- the game's data: animation 998 has attack hitboxes on from frame 10 to 30; 997 makes a
         -- projectile at frame 20, 998 at frame 44
+        -- (the table has the strike's stretch end at frame 18: there is a second attack track in
+        -- that animation, from 18 to 30, which the game's data does not hand out)
         local my_table = { version = 3, monster = "EM0099_00_0", n = 1, listed = 4,
-            anims = { ["1:998"] = { { 10, 30, 6 } } }, shells = { ["1:997"] = 20, ["1:998"] = 44 },
+            anims = { ["1:998"] = { { 10, 18, 6 } } }, shells = { ["1:997"] = 20, ["1:998"] = 44 },
             len = { ["1:997"] = 40, ["1:998"] = 60 }, trees = {}, blends = 0 }
         json.load_file = function(path)
             if path == "PracticeArena/hit_table_EM0099_00_0.json" then return deep_copy(my_table) end
@@ -3471,6 +3482,11 @@ do
         local th = book.moves["2/56"]
         assert(th and th.hbs and #th.hbs[1].mo_list == 2 and th.hbs[1].mo_list[2].k == "1:998",
             "the recording has the animations of the move in their order")
+        -- what was seen of when its hitboxes are live: frames 10 to 30 of the strike
+        local live = book.live["1:998"]
+        assert(live and #live == 1 and math.abs(live[1][1] - 10) <= 2 and math.abs(live[1][2] - 30) <= 2 and book.live["1:997"] == nil,
+            "the frames in which the strike's hitboxes were live, by watching: " .. tostring(live and live[1][1]) .. ".."
+            .. tostring(live and live[1][2]))
         -- switched off: nothing of this
         start(56, 997); tick(6)
         local body, shot, tick_marks = row_marks(moves.view)
@@ -3488,9 +3504,19 @@ do
             "the strike's stretch, while the wind-up plays: " .. #body .. " " .. tostring(body[1] and body[1].at - clock))
         local due, wait = moves.lane_state({ s = 0, e = 2 }, { body[1] }, clock)
         assert(due == false and wait == nil, "it is in the row of the game's data, and no cue")
+        -- (that stretch is the table's and the watched one as one: without what was watched, it ends at frame 18)
+        book.live["1:998"], book.merged = nil, nil
+        tick(1)
+        body = row_marks(moves.view)
+        assert(#body == 1 and math.abs(body[1].dur - 8 / 60) < 0.03, "the table alone: " .. tostring(body[1] and body[1].dur))
+        book.live["1:998"], book.merged = live, nil
+        tick(1)
+        body, shot, tick_marks = row_marks(moves.view)
+        assert(#body == 1 and math.abs(body[1].dur - 20 / 60) < 0.03, "and with what was watched again")
+        tick(-2 + 2)
         -- the game's own "a projectile is made here", for the animation that plays and for the one to come
-        assert(#tick_marks == 2 and math.abs((tick_marks[1].at - clock) - (20 - 6) / 60) < 0.03
-            and math.abs((tick_marks[2].at - clock) - ((30 - 6) / 60 + (44 - f0) / 60)) < 0.06 and tick_marks[2].dur == 0,
+        assert(#tick_marks == 2 and math.abs((tick_marks[1].at - clock) - (20 - 8) / 60) < 0.03
+            and math.abs((tick_marks[2].at - clock) - ((30 - 8) / 60 + (44 - f0) / 60)) < 0.06 and tick_marks[2].dur == 0,
             "where the game's data has an animation make a projectile: a line: " .. #tick_marks)
         -- drawn: purple for the stretch, cyan for the lines - all in the row (y 1043 .. 1061)
         draw.log = {}
@@ -3510,12 +3536,12 @@ do
         assert(purple == 1 and cyan == 2 and thin == 2 and red == 0,
             "drawn in the row, and nowhere else: " .. purple .. " " .. cyan .. " " .. thin .. " " .. red)
         -- the strike begins: its stretch is the playing animation's now - one mark, not two
-        tick(24)
+        tick(22)
         strike()
         tick(2)
         body = row_marks(moves.view)
-        assert(#body == 1 and not body[1].ahead and math.abs((body[1].at - clock) - (10 - st.frame) / 60) < 0.03,
-            "the strike plays: one mark for its stretch: " .. #body)
+        assert(#body == 1 and not body[1].ahead and math.abs((body[1].at - clock) - (10 - st.frame) / 60) < 0.03
+            and math.abs(body[1].dur - 20 / 60) < 0.03, "the strike plays: one mark for its stretch: " .. #body)
         tick(60)
         start(7, 100); tick(200)
         -- a recording of the move that is expected next: its stretches too (the crouch is always
@@ -3657,6 +3683,39 @@ do
             and carried and math.abs(carried.f - 7) < 2 and carried.n == 1 and math.abs(carried.d - 0.2) < 0.05,
             "a beam made in the wind-up and still there when the strike begins: noted for both: "
             .. tostring(made and made.f) .. " " .. tostring(carried and carried.f) .. " " .. tostring(carried and carried.d))
+        -- An animation the table knows nothing of, but whose hitboxes were seen live: the row has it
+        start(53, 995); tick(3)
+        assert(moves.view.table_row == "on" and #row_marks(moves.view) == 1,
+            "an animation the table does not have, watched: " .. tostring(moves.view.table_row))
+        -- Hitboxes that stay on while the animation changes: a stretch of each animation
+        tick(57)
+        st.mot, st.frame = 994, 70
+        tick(40)
+        start(7, 100); tick(200)
+        local l5, l6 = book.live["1:995"], book.live["1:994"]
+        assert(l5 and l6 and math.abs(l6[1][1] - 71) <= 2 and math.abs(l6[#l6][2] - 100) <= 2 and l5[1][1] <= 32,
+            "live through a change of animation: each animation has its stretch: " .. tostring(l6 and l6[1][1]))
+        -- Hitboxes that go off and on again in one animation are two stretches. First a play that is
+        -- cut short after the first of them, then a whole one: the row has both from then on
+        start(54, 993); tick(50)
+        start(7, 100); tick(200)
+        local two = book.live["1:993"]
+        assert(two and #two == 1 and math.abs(two[1][1] - 30) <= 2 and math.abs(two[1][2] - 41) <= 2,
+            "the first stretch: " .. tostring(two and #two))
+        start(54, 993); tick(3)
+        assert(#row_marks(moves.view) == 1, "one stretch is known: " .. #row_marks(moves.view))
+        tick(110)
+        start(7, 100); tick(200)
+        assert(#two == 2 and math.abs(two[2][1] - 80) <= 2 and math.abs(two[2][2] - 100) <= 2,
+            "off and on again: two stretches: " .. #two .. " " .. tostring(two[1][2]))
+        start(54, 993); tick(3)
+        local both = 0
+        for _, h in ipairs(row_marks(moves.view)) do
+            if not h.chained then both = both + 1 end
+        end
+        assert(both == 2, "and the row has the new one, too: " .. both)
+        tick(110)
+        start(7, 100); tick(200)
         -- (an animation that starts over has played, too)
         start(57, 999); tick(37)
         st.frame = 0
@@ -3676,13 +3735,17 @@ do
         moves.save_all()
         local file = saved_tables["PracticeArena/moves_EM0099_00_0.json"]
         assert(file.shots and #file.shots["1:998"] == 4 and file.shots["1:998"][2].k == "Em0099_Shell#RAY"
-            and file.watched and #file.watched["1:998"] == 4, "saved with the moves")
+            and file.watched and #file.watched["1:998"] == 4 and file.live and #file.live["1:998"] == 1, "saved with the moves")
         local copy = deep_copy(file)
         copy.shots["1:998"][5] = { f = "x" }
         copy.shots["1:9"] = "x"
         copy.watched["1:998"][5], copy.watched["1:9"] = 99, "x"
+        copy.live["1:998"][2], copy.live["1:9"], copy.live["1:995"] = { 50, 40 }, "x", nil
+        local recordings = saved_tables["PracticeArena/hitboxes_EM0099_00_0.json"]
+        assert(recordings and recordings.moves["2/53"], "the recordings are saved, too")
         json.load_file = function(path)
             if path == "PracticeArena/moves_EM0099_00_0.json" then return deep_copy(copy) end
+            if path == "PracticeArena/hitboxes_EM0099_00_0.json" then return deep_copy(recordings) end
             if path == "PracticeArena/hit_table_EM0099_00_0.json" then return deep_copy(my_table) end
             return real_load4(path)
         end
@@ -3697,9 +3760,13 @@ do
         end
         assert(#book.watched["1:998"] == 4 and book.watched["1:9"] == nil and again and again.unseen == true,
             "with how far the animations were watched, and which hit is not judged by that")
+        assert(#book.live["1:998"] == 1 and book.live["1:9"] == nil, "and the watched stretches - without what is none")
+        -- (what the file does not have, the recordings do: the belly slam's hitboxes were live from frame 30 to 100)
+        assert(book.live["1:995"] and book.live["1:995"][1][1] <= 32 and book.live["1:995"][#book.live["1:995"]][2] >= 98,
+            "the recordings say when hitboxes were live in their animations: " .. tostring(book.live["1:995"] and book.live["1:995"][1][1]))
         moves.forget()
-        assert(next(moves.books["EM0099_00_0"].shots) == nil and next(moves.books["EM0099_00_0"].watched) == nil,
-            "forgetting a monster forgets what its animations shoot")
+        assert(next(moves.books["EM0099_00_0"].shots) == nil and next(moves.books["EM0099_00_0"].watched) == nil
+            and next(moves.books["EM0099_00_0"].live) == nil, "forgetting a monster forgets what its animations shoot")
         json.load_file, shells.take, shells.note_hit = real_load4, real_take, real_note4
         moves.use_table = false
         hpos = vec(0, 0, 0)
@@ -3778,7 +3845,7 @@ do
     local bare = hit_table.parse({ version = 2, anims = {} })
     assert(bare and next(bare.shells) == nil and next(bare.len) == nil, "a table without those parts is a table")
     assert(hit_table.parse({ version = 1, anims = {} }) == nil and hit_table.parse("x") == nil
-        and hit_table.parse({ version = 4, anims = {} }) == nil, "a version that cannot be read is no table")
+        and hit_table.parse({ version = 5, anims = {} }) == nil, "a version that cannot be read is no table")
     -- a blend stands for the animations it is made of
     local blent = hit_table.parse({ version = 3,
         anims = { ["2:1"] = { { 10, 20, 1 } }, ["2:2"] = { { 50, 60, 2 }, { 18, 30, 1 } }, ["2:3"] = { { 70, 80, 3 } } },
@@ -3973,17 +4040,17 @@ do
     assert(hit_table.job == nil and made_objects == 0, "a look for monsters without a table once a second, not every update")
     steps(1)
     assert(hit_table.job and hit_table.job.enum == "EM0088_00_0" and made_objects == 2
-        and hit_table.status_text():find("making the table of EM0088_00_0 (bank 1 of 22", 1, true),
+        and hit_table.status_text():find("making the table of EM0088_00_0 (bank 1 of 42", 1, true),
         "a monster without a table: one is being made: " .. hit_table.status_text())
     steps(1)
     local n_asked = 0
     for _ in pairs(asked) do n_asked = n_asked + 1 end
     assert(n_asked == 16 and asked["0:0"] and asked["0:15"] and not asked["0:16"], "sixteen animations per update: " .. n_asked)
-    steps(400)
+    steps(520)
     local file = saved_tables["PracticeArena/hit_table_EM0088_00_0.json"]
     assert(finished == "EM0088_00_0" and hit_table.job == nil and hit_table.state["EM0088_00_0"] == "made" and file,
         "the table is finished, and the caller is told: " .. tostring(finished))
-    assert(file.version == 3 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 9,
+    assert(file.version == 4 and file.monster == "EM0088_00_0" and file.n == 3 and file.listed == 9,
         "three of its nine animations have attack hitboxes: " .. tostring(file.n) .. " of " .. tostring(file.listed))
     assert(#file.anims["2:24"] == 1 and file.anims["2:24"][1][1] == 16 and file.anims["2:24"][1][2] == 31
         and file.anims["2:24"][1][3] == 0 and #file.anims["2:187"] == 2 and file.anims["2:187"][2][1] == 168
@@ -4014,30 +4081,31 @@ do
     assert(said_blend == 1, "and the log said so, once: " .. said_blend)
     for key, times in pairs(asked) do assert(times == 1, "every animation is asked for once: " .. key) end
     assert(asked["0:149"] and not asked["0:150"] and asked["2:603"] and not asked["2:604"] and asked["9:305"]
-        and not asked["9:306"] and asked["50:308"] and not asked["50:309"] and asked["51:149"] and not asked["52:0"],
+        and not asked["9:306"] and asked["39:149"] and not asked["40:0"] and asked["50:308"] and not asked["50:309"]
+        and asked["51:149"] and not asked["52:0"],
         "an empty bank is left after 150 numbers, a bank after 300 numbers in a row with nothing")
     check_json(file, "hit_table.json")
     assert(hit_table.status_text() == "1 table(s) made in this session", hit_table.status_text())
     -- a monster that has a table is left alone
-    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 3, anims = {} }
+    files_now["PracticeArena/hit_table_EM0077_00_0.json"] = { version = 4, anims = {} }
     world.enum, finished, asked = "EM0077_00_0", nil, {}
     steps(120)
     assert(hit_table.state["EM0077_00_0"] == "there" and hit_table.job == nil and next(asked) == nil, "it has one: nothing is asked")
     -- one that has a table of the kind before (it knows no blends) gets a new one
-    files_now["PracticeArena/hit_table_EM0078_00_0.json"] = { version = 2, anims = {} }
+    files_now["PracticeArena/hit_table_EM0078_00_0.json"] = { version = 3, anims = {} }
     world.enum = "EM0078_00_0"
     steps(60 - frame % 60)
     assert(hit_table.job and hit_table.job.enum == "EM0078_00_0", "a table of the older kind is made anew")
-    steps(400)
-    assert(finished == "EM0078_00_0" and saved_tables["PracticeArena/hit_table_EM0078_00_0.json"].version == 3, "and finished")
+    steps(520)
+    assert(finished == "EM0078_00_0" and saved_tables["PracticeArena/hit_table_EM0078_00_0.json"].version == 4, "and finished")
     assert(kid_calls == 20 and guard_then[11] == "ok", "the note is written the first time only")
     finished, asked = nil, {}
     -- the game does not answer for a blend's animations: the table is made without them
     world.enum, world.kid_error, kid_calls = "EM0079_00_0", true, 0
     steps(60 - frame % 60)
-    steps(400)
+    steps(520)
     local bare_file = saved_tables["PracticeArena/hit_table_EM0079_00_0.json"]
-    assert(finished == "EM0079_00_0" and bare_file.version == 3 and bare_file.n == 3 and bare_file.blends == 0
+    assert(finished == "EM0079_00_0" and bare_file.version == 4 and bare_file.n == 3 and bare_file.blends == 0
         and next(bare_file.trees) == nil and kid_calls == 1 and hit_table.blends == "off",
         "no answer for a blend: the rest of the table is made, and it is not asked again: " .. kid_calls)
     world.kid_error, finished, asked = false, nil, {}
@@ -4046,7 +4114,7 @@ do
     files_now[GUARD] = { state = "asking", monster = "EM0079_00_0", blend = "50:7" }
     world.enum = "EM0080_00_0"
     steps(60 - frame % 60)
-    steps(400)
+    steps(520)
     local wary = saved_tables["PracticeArena/hit_table_EM0080_00_0.json"]
     assert(finished == "EM0080_00_0" and wary.n == 3 and wary.blends == 0 and kid_calls == 0 and hit_table.blends == "off",
         "the game stopped the last time a blend was asked for: not again")
@@ -4056,7 +4124,7 @@ do
     saved_tables[GUARD] = nil
     world.enum = "EM0081_00_0"
     steps(60 - frame % 60)
-    steps(400)
+    steps(520)
     assert(finished == "EM0081_00_0" and saved_tables["PracticeArena/hit_table_EM0081_00_0.json"].blends == 2
         and kid_calls == 10 and saved_tables[GUARD] == nil, "it went well before: asked, and no note")
     finished, asked = nil, {}
@@ -4071,8 +4139,21 @@ do
     world.here = true
     steps(60)
     assert(hit_table.job and hit_table.job.asked <= 16, "it is back: from the start")
-    steps(400)
+    steps(520)
     assert(finished == "EM0066_00_0" and saved_tables["PracticeArena/hit_table_EM0066_00_0.json"].n == 3, "and finished")
+    -- A blend names an animation of a bank that is not among those tried: that bank is tried too
+    ANIMS["50:9"] = { length = -1, kids = { { 77, 3 }, { 77, 3 } } }
+    ANIMS["77:3"] = { length = 20, keys = { { 2, 6, 1 }, { 7, 1, 1 } } }
+    world.enum, finished, asked = "EM0069_00_0", nil, {}
+    steps(60 - frame % 60)
+    steps(560)
+    local far = saved_tables["PracticeArena/hit_table_EM0069_00_0.json"]
+    assert(finished == "EM0069_00_0" and far.trees["50:9"][1] == "77:3" and far.n == 4 and far.anims["77:3"]
+        and far.anims["77:3"][1][2] == 8 and far.len["77:3"] == 20 and asked["77:149"] and not asked["78:0"] and not asked["76:0"] and asked["77:3"] == 1,
+        "a bank that only a blend names is tried as well: " .. tostring(far and far.n))
+    assert(#hit_table.parse(far).anims["50:9"] == 1, "and the blend stands for its animation")
+    ANIMS["50:9"], ANIMS["77:3"] = nil, nil
+    finished, asked = nil, {}
     -- The monster is put away while its table is being made (the arena swaps it for another of
     -- its kind): no animation component any more. That is no failure: the work stops...
     world.enum, finished, asked = "EM0067_00_0", nil, {}
@@ -4092,7 +4173,7 @@ do
     -- ...and is taken up when one of its kind can be asked, also while the one being put away is still listed
     world.no_motion, world.twin = false, true
     steps(60 - frame % 60)
-    steps(400)
+    steps(520)
     assert(finished == "EM0067_00_0" and saved_tables["PracticeArena/hit_table_EM0067_00_0.json"].n == 3,
         "one of its kind is there again: its table is made: " .. tostring(finished))
     -- the one that is asked is put away, another of its kind is there: the work goes on with that one
@@ -4108,7 +4189,7 @@ do
     steps(2)
     assert(hit_table.job and hit_table.job.char == other and hit_table.job.asked == 96,
         "with another of its kind, from where it had got to: " .. tostring(hit_table.job and hit_table.job.asked))
-    steps(400)
+    steps(520)
     assert(finished == "EM0068_00_0" and saved_tables["PracticeArena/hit_table_EM0068_00_0.json"].listed == 9, "and finished")
     for key, times in pairs(asked) do assert(times == 1, "every animation was asked for once: " .. key) end
     char.get_MotionComponent, characters = real_get, real_characters
@@ -4125,7 +4206,7 @@ do
     -- a game that answers for no animation at all: no table is written
     world.enum, world.nothing = "EM0044_00_0", true
     steps(60 - frame % 60)
-    steps(400)
+    steps(520)
     assert(hit_table.state["EM0044_00_0"] == "failed: the game answered for no animation"
         and saved_tables["PracticeArena/hit_table_EM0044_00_0.json"] == nil, "nothing answered: no table")
     sdk.find_type_definition, sdk.create_instance, json.load_file = real_find, real_create, real_load
