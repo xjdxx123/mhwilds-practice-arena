@@ -227,7 +227,8 @@ end
 
 local function settings()
     return { lead = moves.lead, cue = moves.cue, show_single = moves.show_single, auto = moves.auto,
-        use_hitbox = moves.use_hitbox, show_check = moves.show_check, hitbox_off = hitbox.disabled or false }
+        use_hitbox = moves.use_hitbox, show_check = moves.show_check, hitbox_off = hitbox.disabled or false,
+        use_table = moves.use_table or nil }
 end
 
 local function tap_frame(frame, now)
@@ -236,7 +237,7 @@ local function tap_frame(frame, now)
     local c = rec.cfg
     if c.lead ~= moves.lead or c.cue ~= moves.cue or c.show_single ~= moves.show_single or c.auto ~= moves.auto
         or c.use_hitbox ~= moves.use_hitbox or c.show_check ~= moves.show_check
-        or c.hitbox_off ~= (hitbox.disabled or false) then
+        or c.hitbox_off ~= (hitbox.disabled or false) or c.use_table ~= (moves.use_table or nil) then
         rec.cfg = settings()
         local t = settings()
         t.k = "cfg"

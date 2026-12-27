@@ -42,6 +42,7 @@ local util = require("practice_arena.util")
 local player = require("practice_arena.player")
 local enemy = require("practice_arena.enemy")
 local hitbox = require("practice_arena.hitbox")
+local hit_table = require("practice_arena.hit_table")
 local shells = require("practice_arena.shells")
 local M = {}
 
@@ -103,6 +104,8 @@ local OFF_MAX = 0.25       -- a recording that has that hit this much (s) earlie
 local DOWN_TIME = 2.5     -- after a hit that hurt, attacks pass through me for about this long
 local RESULT_SUCCESS, RESULT_PASS = 0, 2 -- app.Hit.RESULT
 local ASSUMED_WINDOW = 0.25 -- length of a protection whose end is not known yet
+local TABLE_JOIN = 0.25   -- a mark this close (s) to a stretch of the hit table is a mark for that stretch
+M.TABLE_REACH = 12        -- further than this (m) from the monster, a hit of the table is shown faintly
 -- The window of a counter (Foresight Slash ...) is remembered as its earliest and its latest catch.
 -- Up to version 11 an attack that passed through the hunter AFTER the counter had caught one was
 -- taken for a catch as well; with a mod that shields the hunter after a catch, that made Foresight
@@ -146,6 +149,7 @@ local function new_stats()
     --   warned: of the late / fast ones, those with a "comes some time soon" mark up AUDIT_GOOD or longer
     --   false_*: a cue stayed up to its moment and nothing touched me (recording: from hitboxes,
     --            learned: from a hit of the monster's body, shell: from a projectile)
+    --            false_table (there only once it is not zero): from the game's own animation data
     --   false_turn: of false_recording, those where the monster was taken to turn far toward me
     --   unsure: nothing touched me, but I had just been hit (attacks pass through a hunter on the ground)
     --   withdrawn: taken back in mid-move
@@ -164,6 +168,7 @@ M.view = nil              -- what the on-screen panel shows
 M.summary = {}            -- text lines for the menu
 M.auto = true             -- use what was learned about the hunter's own moves
 M.use_hitbox = true       -- read the monster's attack hitboxes (hitbox.lua)
+M.use_table = false       -- hits the reader has not learned: from the game's own animation data (hit_table.lua)
 M.answers = {}            -- weapon name -> { weapon, acts = { [key] = answer }, dirty }
 M.hero_events = {}        -- the last notes about the hunter's own protective moves
 M.feedback = nil          -- { text, till }: shown for a moment after a counter or a hit
@@ -2374,6 +2379,75 @@ local function add_chain(book, mv, elapsed, start_in, prob, depth, hits, now, hl
     return best, best_p, best_loose
 end
 
+-- The table of when this monster's animations can hit (hit_table.lua), or nil. Read once per
+-- monster, when it is first asked for.
+local function table_of(tr)
+    local book = book_for(tr.enum)
+    if book.table == nil then
+        local ok, got = pcall(hit_table.load, tr.enum, M.tap)
+        if not ok then warn_once("table", "cannot read the hit table: " .. tostring(got)) end
+        book.table = ok and got or false
+    end
+    return book.table or nil
+end
+
+-- Has the reader itself seen what this animation of the move does: hitboxes recorded in it, or
+-- a hit of the monster's body taken in it?
+local function animation_known(mv, mkey)
+    for _, hb in ipairs(mv.hbs or NONE) do
+        if hb.keys[mkey] then return true end
+    end
+    for _, p in ipairs(mv.pts) do
+        if p.mkey == mkey and p.src ~= "shell" then return true end
+    end
+    return false
+end
+
+-- Hits the game itself tells of: the animation that is playing switches attack hitboxes on from
+-- one of its frames to another, and that is known from its first frame on - for an animation
+-- the reader has never seen as well as for one it has.
+--
+-- The table does not know where the hitbox goes. So it only fills gaps. In an animation the
+-- reader has seen for itself (a recording knows where the hitboxes go, a hit that was taken
+-- where it lands) it is no cue: its stretch is only drawn, as a band over the timeline, to be
+-- compared with what was learned. It is no cue either for a stretch of time the timeline already
+-- has a cue for. Far away from the monster its mark is a faint one.
+local function add_table_hits(tr, mv, hl, hits, now)
+    if not M.use_table or not tr.mkey or not tr.frame then return false end
+    local tab = table_of(tr)
+    local ranges = tab and tab[tr.mkey]
+    if not ranges then return false end
+    local seen = animation_known(mv, tr.mkey)
+    local known, added = #hits, false
+    local far = hl ~= nil and math.sqrt(hl[1] * hl[1] + hl[3] * hl[3]) > M.TABLE_REACH
+    for _, r in ipairs(ranges) do
+        local first, last = (r[1] - tr.frame) / tr.rate, (r[2] - tr.frame) / tr.rate
+        if seen then
+            if last > -0.15 and first < 10 then
+                hits[#hits + 1] = { at = now + first, n = 2, dur = last - first, tab = true, band = true, info = true,
+                    id = r, mv = mv }
+            end
+        elseif last > -0.15 and first < 10 then
+            local covered = false
+            for i = 1, known do
+                local h = hits[i]
+                local t = h.at - now
+                if not h.loose and not h.info and (h.n >= 2 or M.show_single)
+                    and t <= last + TABLE_JOIN and t + (h.dur or 0) >= first - TABLE_JOIN then
+                    covered = true
+                    break
+                end
+            end
+            if not covered then
+                hits[#hits + 1] = { at = now + first, n = 2, dur = last - first, tab = true, id = r, mv = mv,
+                    info = far or nil }
+                added = true
+            end
+        end
+    end
+    return added
+end
+
 local function build_view(now)
     local tr = focus
     if not tr or not tr.key or not tr.move then
@@ -2397,6 +2471,7 @@ local function build_view(now)
         hl_next = { x, y, z }
     end
     local next_name, next_p, next_loose = add_chain(book_for(tr.enum), mv, elapsed, 0, 1, 1, hits, now, hl_next, nil, tr)
+    local from_table = add_table_hits(tr, mv, hl, hits, now)
     table.sort(hits, function(a, b) return a.at < b.at end)
     M.view = {
         monster = tr.label, name = mv.name or ("move " .. tr.key), key = tr.key,
@@ -2404,6 +2479,7 @@ local function build_view(now)
         next_name = next_name and string.format("%s (%d%%%s)", next_name, math.floor(next_p * 100 + 0.5),
             next_loose and ", when varies" or "") or nil,
         angry = tr.angry,
+        from_table = from_table or nil,
         lanes = build_lanes(),
     }
 end
@@ -2448,7 +2524,8 @@ local function audit_close(e)
             return
         end
         local key = e.src == "recording" and "false_recording" or (e.shell and "false_shell" or "false_learned")
-        c[key] = c[key] + 1
+        if e.src == "table" then key = "false_table" end -- (counted only once there is one: see new_stats)
+        c[key] = (c[key] or 0) + 1
         local turn = math.floor(math.deg(e.turn or 0) + 0.5)
         if e.src == "recording" and turn >= AUDIT_TURN then c.false_turn = c.false_turn + 1 end
         local m = audit_move(c, e.name)
@@ -2470,7 +2547,8 @@ local function audit_view(now)
         local where = nil
         for _, hit in ipairs(v.hits) do
             -- only what is on the visible stretch of the timeline counts as shown
-            local on = hit.at - now <= SPAN and hit.at + (hit.dur or 0) > now - 0.3
+            -- (a band of the hit table is only drawn: it is no mark of its own)
+            local on = not hit.band and hit.at - now <= SPAN and hit.at + (hit.dur or 0) > now - 0.3
             local cue = on and not hit.info and not hit.loose and (hit.n >= 2 or M.show_single)
             if on and (cue or hit.info or hit.loose) then
                 local e, near = nil, AUDIT_SAME
@@ -2491,20 +2569,23 @@ local function audit_view(now)
                             or ((tr.mframes or 9) <= 1 and "anim") or "run"
                     end
                 else
+                    -- (a mark of the hit table and a mark of the reader's own for about the same
+                    -- moment are two marks: neither takes the other's place)
                     near = AUDIT_JOIN
                     for _, o in ipairs(eps) do
                         local d = math.abs(o.at - hit.at)
-                        if d < near then e, near = o, d end
+                        if d < near and (o.tab or false) == (hit.tab or false) then e, near = o, d end
                     end
                 end
                 if not e then
-                    e = { at = hit.at, dur = hit.dur or 0, born = now, name = hit.mv and hit.mv.name or v.name, id = hit.id }
+                    e = { at = hit.at, dur = hit.dur or 0, born = now, name = hit.mv and hit.mv.name or v.name, id = hit.id,
+                        tab = hit.tab }
                     eps[#eps + 1] = e
                 end
                 if cue then
                     if e.gmark ~= now then -- the first cue of this look for that moment decides
                         e.at, e.dur = hit.at, hit.dur or 0
-                        e.src, e.chained = hit.reach and "recording" or "learned", hit.chained or false
+                        e.src, e.chained = hit.reach and "recording" or (hit.tab and "table" or "learned"), hit.chained or false
                         e.shell, e.stuck = hit.shell, hit.near
                         if hit.sp then e.sp = hit.sp end
                         e.name = hit.mv and hit.mv.name or e.name
@@ -2683,6 +2764,13 @@ local function build_summary()
             c.warned, c.jumped)
         out[#out + 1] = string.format("  cues that stayed up and nothing came: %d from hitboxes (%d: it did not turn to me), %d from hits taken, %d projectiles",
             c.false_recording, c.false_turn, c.false_learned, c.false_shell)
+        if c.false_table then out[#out + 1] = string.format("  ... and %d from the game's animation data", c.false_table) end
+    end
+    if M.use_table and tr then
+        local tab, n = table_of(tr), 0
+        for _ in pairs(tab or NONE) do n = n + 1 end
+        out[#out + 1] = tab and string.format("Game data: %d animations of %s are known to switch attack hitboxes on", n, tr.label)
+            or string.format("Game data: nothing for %s yet (the research probe lists a monster's animations)", tr.label)
     end
     M.summary = out
 end
@@ -2827,6 +2915,7 @@ function M.draw()
     if v.angry then title = title .. "  [enraged]" end
     if v.next_name then title = title .. "   -> then: " .. v.next_name end
     if not v.known then title = title .. "   (not learned yet - let it hit you once)" end
+    if v.from_table then title = title .. "   [game data]" end
     local note = M.show_check and M.cue_note or nil
     if note and note.till <= now then note = nil end
     draw.filled_rect(left - 8, y0 - 28, label_w + w + 16, bar_h + (note and 116 or 96), 0x90000000)
@@ -2871,13 +2960,22 @@ function M.draw()
                 draw.filled_rect(a, y0, b - a, 3, 0xE020C0FF)
                 draw.filled_rect(a, y0 + bar_h - 3, b - a, 3, 0xE020C0FF)
             end
+        elseif hit.band then
+            -- what the game's animation data says about an animation I know: when its hitboxes are
+            -- live, as a strip above the timeline - to be compared with what was learned
+            local a = math.max(x0, line_x + (hit.at - now) * px_per_s)
+            local b = math.min(x0 + w, line_x + (hit.at - now + (hit.dur or 0)) * px_per_s)
+            if b > a then draw.filled_rect(a, y0 - 7, b - a, 4, 0xE0E040C0) end
         elseif hit.n >= 2 or M.show_single or hit.info then
             local hx = line_x + (hit.at - now) * px_per_s
             local hx2 = math.min(x0 + w, hx + math.max(3, (hit.dur or 0) * px_per_s))
             if hx < x0 then hx = x0 end
             if hx2 > hx then
-                -- solid: will reach me; faint: seen once, or a hitbox that does not come to where I stand
-                draw.filled_rect(hx, y0, hx2 - hx, bar_h, (hit.n >= 2 and not hit.info) and 0xD03030FF or 0x703030FF)
+                -- solid: will reach me; faint: seen once, or a hitbox that does not come to where I stand.
+                -- Purple instead of red: not learned - the game's own animation data says so
+                local solid = hit.n >= 2 and not hit.info
+                draw.filled_rect(hx, y0, hx2 - hx, bar_h, hit.tab and (solid and 0xD0E040C0 or 0x70E040C0)
+                    or (solid and 0xD03030FF or 0x703030FF))
             end
         end
     end

@@ -422,6 +422,9 @@ function R.settings(c)
     moves.lead, moves.cue = c.lead, c.cue
     moves.show_single, moves.auto, moves.use_hitbox, moves.show_check = c.show_single, c.auto, c.use_hitbox, c.show_check
     hitbox.disabled = c.hitbox_off or nil
+    moves.use_table = c.use_table == true
+    -- (settings to try a recording with, whatever it was made with: see replay.py --table)
+    for name, value in pairs(R.force or {}) do moves[name] = value end
 end
 
 -- The beginning of a recording (the "start" of its first file).

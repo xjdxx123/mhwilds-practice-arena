@@ -14,6 +14,10 @@ without anybody fighting again.
     python tools/replay/replay.py --carry         what one recording taught goes into the next
     python tools/replay/replay.py --moves         the cue check move by move
     python tools/replay/replay.py --out <dir>     write each playback's full numbers there
+    python tools/replay/replay.py --table         with the hit tables of the game's data folder
+                                                  (hit_table_<monster>.json), whatever the recording
+                                                  was made with
+    python tools/replay/replay.py --blank         as if nothing had been learned about any monster
 
 A playback through the scripts that made the recording must come to the very
 numbers the game had ("same as in the game"). Needs the `lupa` package.
@@ -32,10 +36,11 @@ except Exception:  # older lupa builds ship a single runtime
 HERE = pathlib.Path(__file__).resolve().parent
 AUTORUN = HERE.parent.parent / "reframework" / "autorun"
 GAME_TRACE = pathlib.Path(r"D:\SteamLibrary\steamapps\common\MonsterHunterWilds\reframework\data\PracticeArena\trace")
+GAME_DATA = GAME_TRACE.parent
 NAME = re.compile(r"^(?P<id>\d{8}_\d{6}[a-z]?|x\d+[a-z]?)_(?:c(?P<chunk>\d{4})\.json|(?P<end>end)\.json|b(?P<n>\d+)_(?P<book>.+))$")
 # counts of the cue check, in the order they are printed
 CUE = ["hits", "early", "late", "fast", "none", "faint", "warned", "jumped", "false_recording", "false_turn",
-       "false_learned", "false_shell", "unsure", "withdrawn"]
+       "false_learned", "false_shell", "false_table", "unsure", "withdrawn"]
 GEO = ["n", "ok", "early", "late", "miss"]
 
 
@@ -162,11 +167,14 @@ def runtime(autorun, load_json):
     return lua, r
 
 
-def play(recording, autorun=AUTORUN, carry=None):
+def play(recording, autorun=AUTORUN, carry=None, tables=None, blank=False):
     """Plays one recording through the scripts in `autorun`.
 
     carry: a dict {file name: contents}; when given, the reader's files come from it where it has
     them (what an earlier playback saved) and what this playback saves goes into it.
+    tables: a folder; when given, the reader is told to use hit tables and is handed the
+    hit_table_<monster>.json files of that folder (none where there is none).
+    blank: nothing has been learned about any monster (what the hunter's own moves do is kept).
     Returns a dict: counters, stats, same (None when there is nothing to compare with), notes ...
     """
     loads, missing = {}, []
@@ -174,8 +182,15 @@ def play(recording, autorun=AUTORUN, carry=None):
     def load_json(name):
         n = loads[name] = loads.get(name, 0) + 1
         lua = r.lua
+        if tables is not None and (name.startswith("hit_table_") or name.startswith("tracks_table_")):
+            path = pathlib.Path(tables) / name
+            if name.startswith("hit_table_") and path.exists():
+                return to_lua(lua, json.loads(path.read_text(encoding="utf-8")))
+            return None
         if carry is not None and name in carry:
             return to_lua(lua, carry[name])
+        if blank and (name.startswith("moves_") or name.startswith("hitboxes_")):
+            return None
         got = recording.book(name, n)
         if got is None and n not in none.get(name, ()):  # the recording has no such read: logic that reads more often
             last = max(recording.files["books"].get(name, {0: None}))
@@ -184,9 +199,12 @@ def play(recording, autorun=AUTORUN, carry=None):
         return to_lua(lua, got) if got is not None else None
 
     lua, r = runtime(autorun, load_json)
+    if tables is not None:
+        r.force = to_lua(lua, {"use_table": True})
 
     out = {"id": recording.id, "frames": 0, "files": 0, "monsters": {}, "checks": [], "reader_recorded": None,
-           "complete": recording.complete, "seconds": 0.0, "why": None, "carried": carry is not None}
+           "complete": recording.complete, "seconds": 0.0, "why": None,
+           "carried": carry is not None or tables is not None or blank}
     none = {}  # file name -> the reads that found no file
     first_clock = None
     for chunk in recording.chunks():
@@ -297,7 +315,8 @@ def describe(res, base=None, moves=False):
         parts = [f"hits {hits}: early {cue['early']}, late {cue['late']}, fast {cue['fast']}, none {cue['none']}"
                  f" (mean lead {lead:.2f} s)",
                  f"jumped {cue['jumped']}" + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(why.items())) + ")" if why else ""),
-                 f"false alarms: recording {cue['false_recording']}, learned {cue['false_learned']}, shell {cue['false_shell']}",
+                 f"false alarms: recording {cue['false_recording']}, learned {cue['false_learned']}, shell {cue['false_shell']}"
+                 + (f", table {cue['false_table']}" if cue["false_table"] else ""),
                  f"withdrawn {cue['withdrawn']}",
                  f"recordings right {geo['ok']}/{geo['n']}"]
         return f"  {label:<6}" + "   ".join(parts)
@@ -363,6 +382,10 @@ def main(argv=None):
     ap.add_argument("--carry", action="store_true", help="what a playback learned goes into the next one")
     ap.add_argument("--moves", action="store_true", help="the cue check move by move")
     ap.add_argument("--out", help="a folder for each playback's full numbers (json)")
+    ap.add_argument("--table", action="store_true",
+                    help="with hit tables (side by side with the same playback without them, unless --base is given)")
+    ap.add_argument("--table-dir", default=str(GAME_DATA), help="where the hit_table_<monster>.json files are")
+    ap.add_argument("--blank", action="store_true", help="as if nothing had been learned about any monster")
     args = ap.parse_args(argv)
     try:
         sys.stdout.reconfigure(errors="replace")
@@ -378,9 +401,13 @@ def main(argv=None):
         return 1
     carry, base_carry = ({}, {}) if args.carry else (None, None)
     total, base_total, bad = {}, {}, 0
+    tables = args.table_dir if args.table else None
+    side = args.base or (args.scripts if args.table else None)  # what is played side by side, without tables
+    if side and carry is not None:
+        base_carry = {}
     for rec in recs:
-        res = play(rec, args.scripts, carry)
-        base = play(rec, args.base, base_carry) if args.base else None
+        res = play(rec, args.scripts, carry, tables, args.blank)
+        base = play(rec, side, base_carry, None, args.blank) if side else None
         print("\n".join(describe(res, base, args.moves)))
         for k, v in cue_line(res["counters"])[0].items():
             total[k] = total.get(k, 0) + v
@@ -396,9 +423,9 @@ def main(argv=None):
             (out / f"{rec.id}.json").write_text(json.dumps(keep, indent=1, ensure_ascii=False), encoding="utf-8")
     if len(recs) > 1:
         print("all recordings together:")
-        if args.base:
+        if side:
             print("  base  " + ", ".join(f"{k} {base_total[k]}" for k in CUE))
-        print("  " + ("now   " if args.base else "") + ", ".join(f"{k} {total[k]}" for k in CUE))
+        print("  " + ("now   " if side else "") + ", ".join(f"{k} {total[k]}" for k in CUE))
     return 1 if bad else 0
 
 

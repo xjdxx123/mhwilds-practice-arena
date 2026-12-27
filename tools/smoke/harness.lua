@@ -2487,6 +2487,182 @@ do
     assert(next(moves.books["EM0099_00_0"].moves) == nil, "forget did not clear the moves")
     moves.forget_answers()
     assert(next(moves.answers[wname].acts) == nil, "forget did not clear my own moves")
+    -- The hit table: hits the reader has not learned, from the game's own animation data
+    -- (hit_table.lua). An animation that plays has a stretch in the table: from which of its frames
+    -- to which its hitboxes are live. (In a function of its own: a function holds 200 names at most.)
+    ;(function()
+        local real_load2 = json.load_file
+        local TABLE = "PracticeArena/hit_table_EM0099_00_0.json"
+        local table_reads = 0
+        local the_table = { version = 1, monster = "EM0099_00_0", n = 5, anims = {
+            ["1:800"] = { { 30, 45, 4 } }, ["1:821"] = { { 43, 44, 2 } }, ["1:831"] = { { 0, 20, 2 } },
+            ["1:840"] = { { 30, 45, 4 } }, ["1:850"] = { { 20, 40, 6 } } } }
+        json.load_file = function(path)
+            if path == TABLE then
+                table_reads = table_reads + 1
+                return deep_copy(the_table)
+            end
+            return real_load2(path)
+        end
+        names[30], names[32], names[33], names[34], names[35] = "cEm0099ActPounce", "cEm0099ActSlam", "cEm0099ActSwipe",
+            "cEm0099ActStomp", "cEm0099ActGore"
+        local function touch()
+            h_touch.pre({ 0, hunter, hit_from(em_obj) }); h_touch.post(3)
+            h_dmg.pre({ 0, hunter, hit_from(em_obj) })
+            tick(1)
+        end
+        local function count(view, what)              -- "cue": a cue of the table; "band"; "faint"; "own": a cue of the reader's own
+            local n = 0
+            for _, h in ipairs(view.hits) do
+                local is = (h.band and "band") or (h.tab and (h.info and "faint" or "cue")) or (not h.info and "own") or "other"
+                if is == what then n = n + 1 end
+            end
+            return n
+        end
+        local c = moves.stats.cue
+        hpos = vec(0, 0, 3)
+        -- switched off: no mark, and the file is not read
+        start(7, 100); tick(200)
+        start(30, 800); tick(6)
+        assert(#moves.view.hits == 0 and table_reads == 0 and moves.view.from_table == nil,
+            "switched off, the table says nothing and is not read: " .. #moves.view.hits .. " " .. table_reads)
+        -- switched on: a cue for the stretch of the animation that plays, from its first frame on
+        moves.use_table = true
+        tick(1)
+        local v = moves.view
+        assert(#v.hits == 1 and v.hits[1].tab and not v.hits[1].info and not v.hits[1].band and v.hits[1].n == 2
+            and v.from_table == true, "an animation never seen: its hit is on the timeline: " .. #v.hits)
+        assert(math.abs((v.hits[1].at - clock) - (30 - 7) / 60) < 0.02 and math.abs(v.hits[1].dur - 15 / 60) < 0.02,
+            "when its hitboxes go live, and for how long: " .. tostring(v.hits[1].at - clock) .. " " .. tostring(v.hits[1].dur))
+        assert(v.hits[1].mv == moves.books["EM0099_00_0"].moves["2/30"], "it is a mark of the running move")
+        moves.draw()
+        -- it comes: the cue check says where the cue came from
+        tick(26)
+        local hits_before = c.hits
+        touch()
+        local last = c.log[#c.log]
+        assert(c.hits == hits_before + 1 and last.src == "table" and last.lead > 0.35 and last.lead < 0.5
+            and last.name == "Pounce", "a hit that the table's cue foretold: " .. tostring(last.src) .. " " .. tostring(last.lead))
+        -- from now on the reader has seen this animation for itself: its own mark is the cue, and the
+        -- table's stretch is only drawn, as a band
+        start(7, 100); tick(200)
+        start(30, 800); tick(6)
+        v = moves.view
+        assert(count(v, "own") == 1 and count(v, "band") == 1 and count(v, "cue") == 0 and #v.hits == 2
+            and v.from_table == nil, "an animation the reader knows: its own cue, and the table as a band: "
+            .. count(v, "own") .. " " .. count(v, "band") .. " " .. count(v, "cue"))
+        for _, h in ipairs(v.hits) do
+            assert(not h.band or (h.tab and h.info == true and math.abs(h.dur - 0.25) < 0.02), "a band is no cue")
+        end
+        moves.draw()
+        -- the hit lands late in that stretch, a while after the reader's own mark: the band, which
+        -- is only drawn, must not be taken for the mark that foretold it
+        tick(38); touch()
+        last = c.log[#c.log]
+        assert(last.name == "Pounce" and last.src == "learned" and last.what ~= "none" and not last.faint,
+            "a band is not followed by the cue check: " .. tostring(last.src) .. " " .. tostring(last.what))
+        -- another animation of a move whose hit is known: the timeline has a cue for that time already
+        start(7, 100); tick(200)
+        start(33, 830); tick(12); touch()
+        start(7, 100); tick(200)
+        start(33, 831); tick(3)
+        v = moves.view
+        assert(count(v, "own") >= 1 and count(v, "cue") == 0 and count(v, "band") == 0,
+            "a stretch the timeline has a cue for gets none from the table: " .. count(v, "own") .. " " .. count(v, "cue"))
+        -- a cue of the reader's own a little later than the table's: they are two marks. The hit
+        -- comes when the reader's own says, and that cue has been up since the move began
+        start(7, 100); tick(200)
+        start(32, 820); tick(60); touch()
+        start(7, 100); tick(200)
+        start(32, 821); tick(10)
+        v = moves.view
+        assert(count(v, "own") == 1 and count(v, "cue") == 1, "both are on the timeline: " .. count(v, "own") .. " " .. count(v, "cue"))
+        -- (the animation speeds up for a moment: the table's mark, which goes by the frame, moves
+        -- away from the reader's own, which goes by the clock here)
+        st.step = 2
+        tick(5)
+        st.step = 1
+        tick(45); touch()
+        last = c.log[#c.log]
+        assert(last.name == "Slam" and last.src == "learned" and last.what == "early" and last.lead > 0.95,
+            "the table's mark does not take the place of the reader's own in the cue check: " .. tostring(last.src)
+            .. " " .. tostring(last.what) .. " " .. tostring(last.lead))
+        -- a cue of the table, and nothing comes: counted apart
+        local false_own = c.false_learned + c.false_recording
+        start(7, 100); tick(200)
+        start(34, 840); tick(120)
+        assert(c.false_table == 1 and c.false_learned + c.false_recording == false_own
+            and c.false_log[#c.false_log].src == "table",
+            "a false alarm of the table: " .. tostring(c.false_table))
+        -- far from the monster the table's mark is a faint one
+        hpos = vec(0, 0, 40)
+        start(7, 100); tick(5)
+        start(34, 840); tick(6)
+        v = moves.view
+        assert(count(v, "faint") == 1 and count(v, "cue") == 0, "far away: faint: " .. count(v, "faint"))
+        hpos = vec(0, 0, 3)
+        tick(1)
+        assert(count(moves.view, "cue") == 1, "near again: a cue")
+        -- an enraged monster plays its animations faster: the stretch comes sooner by the clock
+        st.step = 2
+        start(7, 100); tick(40)
+        start(34, 840); tick(5)
+        v = moves.view
+        -- (20 frames to go: a third of a second at the usual speed; the reader is still catching up
+        -- with the new speed, and already says a fifth)
+        assert(count(v, "cue") == 1 and v.hits[1].at - clock > 0.15 and v.hits[1].at - clock < 0.25,
+            "a faster animation: " .. tostring(v.hits[1] and v.hits[1].at - clock))
+        st.step = 1
+        start(7, 100); tick(40)
+        -- the menu says what there is, and the file was read once
+        local said = false
+        for _ = 1, 120 do
+            tick(1)
+            for _, line in ipairs(moves.summary) do
+                if line == "Game data: 5 animations of Monster 99 are known to switch attack hitboxes on" then said = true end
+            end
+        end
+        assert(said and table_reads == 1, "the menu says what the table holds; it is read once: " .. table_reads)
+        moves.use_table = false
+        start(7, 100); tick(5)
+        start(34, 840); tick(6)
+        assert(#moves.view.hits == 0, "switched off again: nothing")
+
+        -- A recorded fight with the table: the recorder writes down that it is used and keeps the
+        -- table with the recording (the playback outside the game must come to the same numbers).
+        local trace = require("practice_arena.trace")
+        saved_tables[TABLE] = deep_copy(the_table)
+        moves.save_all()
+        json.load_file = function(path) return deep_copy(saved_tables[path]) end
+        trace.start()
+        assert(trace.active and moves.tap, "the recorder did not start: " .. tostring(trace.state))
+        start(7, 100); tick(30)
+        moves.use_table = true
+        start(34, 840); tick(120)                     -- a cue of the table, and nothing comes
+        start(7, 100); tick(200)
+        start(35, 850); tick(25); touch()             -- a cue of the table, and it comes
+        tick(60)
+        local id, cue = trace.active.id, moves.stats.cue
+        assert(cue.false_table == 1 and cue.hits == 1 and cue.log[#cue.log].src == "table",
+            "the recorded fight has a hit and a false alarm of the table: " .. tostring(cue.false_table) .. " " .. cue.hits)
+        trace.stop("harness: the hit table")
+        moves.use_table = false
+        json.load_file = real_load2
+        assert(saved_tables[TRACE_DIR .. id .. "_b1_hit_table_EM0099_00_0.json"],
+            "the table the reader read is kept with the recording")
+        local told = false
+        for path, t in pairs(saved_tables) do
+            if path:sub(1, #TRACE_DIR + #id + 2) == TRACE_DIR .. id .. "_c" then
+                for _, e in ipairs(t.frames) do
+                    if type(e) == "table" and e.k == "cfg" and e.use_table == true then told = true end
+                end
+            end
+        end
+        assert(told, "the recording says that the table was switched on")
+        saved_tables[TABLE] = nil
+        logs[#logs + 1] = "harness: hit table in the move reader ok"
+    end)()
+
     -- a dead monster is dropped
     st.dead = true
     tick(11)
@@ -2497,6 +2673,99 @@ do
     player.character, player.game_object, player.position = real.character, real.object, real.position
     moves.label_of = real.label_of
     logs[#logs + 1] = "harness: move reader ok"
+end
+
+-- The hit table itself (hit_table.lua): made from what the research probe listed, kept small.
+do
+    local hit_table = require("practice_arena.hit_table")
+    local A = hit_table.ATTACK
+    local function keys(list)                         -- { frame, width, set } ... -> the keys of _RequestSetID
+        local out = {}
+        for i, k in ipairs(list) do out[i] = { f = k[1], w = k[2], v = k[3] } end
+        return { valid = true, type = "U32", count = #out, keys = out }
+    end
+    local listed = { version = 1, monster = "EM0077_00_0", done = true, motions = {
+        -- one range: where it begins with its width, and its last frame
+        { b = 2, m = 24, name = "bite", ["end"] = 31.0, keys = { [A] = { _RequestSetID = keys({ { 16, 16, 0 }, { 31, 1, 0 } }) } } },
+        -- two ranges on one track
+        { b = 2, m = 187, name = "spin", ["end"] = 360.0, keys = { [A] = { _RequestSetID = keys({ { 94, 31, 3 }, { 124, 1, 3 },
+            { 168, 58, 15 }, { 225, 1, 15 } }) } } },
+        -- written longer than the animation is
+        { b = 2, m = 27, name = "glide", ["end"] = 42.0, keys = { [A] = { _RequestSetID = keys({ { 0, 61, 7 }, { 60, 1, 7 } }) } } },
+        -- no attack track; one that was not answered; one whose keys are not valid
+        { b = 4, m = 1, name = "walk", ["end"] = 292.0 },
+        { b = 2, m = 30, name = "odd", ["end"] = 50.0, keys = { [A] = { _RequestSetID = false } } },
+        { b = 2, m = 31, name = "odd2", ["end"] = 50.0,
+            keys = { [A] = { _RequestSetID = { valid = false, keys = { { f = 1, w = 5, v = 2 } } } } } },
+        -- another track only
+        { b = 2, m = 32, name = "shot", ["end"] = 50.0, keys = { ["app.motion_track.ShellCreate"] = { _RequestSetID = keys({ { 5, 1, 0 } }) } } },
+    } }
+    local made = hit_table.convert(listed)
+    assert(made and made.version == 1 and made.monster == "EM0077_00_0" and made.n == 3,
+        "three animations with attack hitboxes: " .. tostring(made and made.n))
+    local bite, spin, glide = made.anims["2:24"], made.anims["2:187"], made.anims["2:27"]
+    assert(#bite == 1 and bite[1][1] == 16 and bite[1][2] == 31 and bite[1][3] == 0,
+        "a range: its first frame, its last, the request set - the key of its last frame is no range of its own")
+    assert(#spin == 2 and spin[1][1] == 94 and spin[1][2] == 125 and spin[1][3] == 3 and spin[2][1] == 168
+        and spin[2][2] == 226 and spin[2][3] == 15, "two ranges of one animation")
+    assert(#glide == 1 and glide[1][2] == 42, "a range ends with its animation")
+    assert(made.anims["4:1"] == nil and made.anims["2:30"] == nil and made.anims["2:31"] == nil and made.anims["2:32"] == nil,
+        "nothing for an animation without a track of attack hitboxes")
+    check_json(made, "hit_table.json")
+    listed.done = false
+    assert(hit_table.convert(listed) == nil and hit_table.convert(nil) == nil, "a list that was not finished makes no table")
+    listed.done = true
+    -- read back: what is broken is left out
+    local parsed = hit_table.parse({ version = 1, anims = { ["2:24"] = { { 16, 31, 0 } }, ["2:9"] = { { 5, 2, 1 }, "x", { 7 } },
+        ["2:10"] = { { 3, 8 } } } })
+    assert(parsed["2:24"][1][2] == 31 and parsed["2:9"] == nil and parsed["2:10"][1][3] == -1,
+        "a table is read back; a range that ends before it begins is left out")
+    assert(hit_table.parse({ version = 2, anims = {} }) == nil and hit_table.parse("x") == nil, "another version is no table")
+    -- the file of a monster: read; or made, once, from the probe's list
+    local real_load, files, read = json.load_file, {}, {}
+    json.load_file = function(path)
+        read[#read + 1] = path
+        return deep_copy(files[path])
+    end
+    local told = {}
+    local tap = { loaded = function(name, saved) told[#told + 1] = name .. (saved == nil and " (none)" or "") end }
+    assert(hit_table.load("EM0077_00_0", tap) == nil and #read == 2 and told[1] == "hit_table_EM0077_00_0.json (none)"
+        and told[2] == "tracks_table_EM0077_00_0.json (none)" and saved_tables["PracticeArena/hit_table_EM0077_00_0.json"] == nil,
+        "no table and no list: nothing - and the recorder is told of both reads")
+    files["PracticeArena/tracks_table_EM0077_00_0.json"] = listed
+    local got = hit_table.load("EM0077_00_0", nil)
+    local written = saved_tables["PracticeArena/hit_table_EM0077_00_0.json"]
+    assert(got and got["2:187"][2][1] == 168 and written and written.n == 3 and written.anims["2:24"][1][2] == 31,
+        "made from the probe's list, and written down")
+    files["PracticeArena/hit_table_EM0077_00_0.json"] = written
+    files["PracticeArena/tracks_table_EM0077_00_0.json"] = nil
+    read, told = {}, {}
+    got = hit_table.load("EM0077_00_0", tap)
+    assert(got and got["2:27"][1][2] == 42 and #read == 1 and #told == 1 and told[1] == "hit_table_EM0077_00_0.json",
+        "next time the table itself is read, and nothing else")
+    json.load_file = real_load
+    saved_tables["PracticeArena/hit_table_EM0077_00_0.json"] = nil
+
+    -- the box in the menu: an experiment, off unless asked for
+    local moves = require("practice_arena.moves")
+    run(cb.update)
+    assert(moves.use_table == false, "the hit table is not used unless asked for")
+    local real_checkbox, set = imgui.checkbox, true
+    imgui.checkbox = function(label, v)
+        if label:find("^Experiment: hits I have not learned") and set ~= nil then return true, set end
+        return real_checkbox(label, v)
+    end
+    run(cb.ui)
+    set = nil
+    for _ = 1, 130 do run(cb.update) end
+    assert(moves.use_table == true and saved_tables["PracticeArena/config.json"].move_table == true,
+        "ticked in the menu, the reader uses the table, and the choice is stored")
+    set = false
+    run(cb.ui)
+    imgui.checkbox = real_checkbox
+    run(cb.update)
+    assert(moves.use_table == false, "unticked: off")
+    logs[#logs + 1] = "harness: hit table ok"
 end
 
 for _ = 1, 100 do run(cb.update); run(cb.frame) end   -- monster list gets built

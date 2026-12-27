@@ -86,6 +86,8 @@ local function load_config()
     cfg.move_show_single = flag(saved.move_show_single, true)
     cfg.move_auto = flag(saved.move_auto, true)
     cfg.move_hitbox = flag(saved.move_hitbox, true)
+    -- experiment: hits the reader has not learned, from the game's own animation data (hit_table.lua)
+    cfg.move_table = flag(saved.move_table, false)
     cfg.move_check = flag(saved.move_check, true)
     -- write every fight down for playing it back outside the game (trace.lua). Off unless asked for:
     -- it is of use to whoever works on the timing logic, and costs about half a megabyte a minute
@@ -560,6 +562,7 @@ local function game_update()
     moves.show_single = cfg.move_show_single == true
     moves.auto = cfg.move_auto == true
     moves.use_hitbox = cfg.move_hitbox == true
+    moves.use_table = cfg.move_table == true
     moves.show_check = cfg.move_check == true
     moves.set_preset(cfg.move_preset, (cfg.move_leads[cfg.move_preset] or 100) / 1000)
     shells.enabled = cfg.move_shells == true and cfg.move_reader == true
@@ -964,6 +967,10 @@ local function draw_moves()
     changed, v = imgui.checkbox("Read the monster's hitboxes: learn by watching, timing for where I stand",
         cfg.move_hitbox == true)
     set_cfg("move_hitbox", changed, v)
+    changed, v = imgui.checkbox(
+        "Experiment: hits I have not learned, from the game's own animation data (purple marks)",
+        cfg.move_table == true)
+    set_cfg("move_table", changed, v)
     changed, v = imgui.checkbox("Learn my own evasive moves and time each of them (per weapon)", cfg.move_auto == true)
     set_cfg("move_auto", changed, v)
     imgui.text("Until one of my moves is learned, this answer is used:")
