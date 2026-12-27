@@ -2768,6 +2768,125 @@ do
     logs[#logs + 1] = "harness: hit table ok"
 end
 
+-- The second way to find shells (shells.lua): the game calls every live shell's own lateUpdate
+-- once a frame; a hook on that call reads where the shell is and what its hitboxes are.
+do
+    local shells = require("practice_arena.shells")
+    local util = require("practice_arena.util")
+    local real_clock, clock = util.clock, 9000.0
+    util.clock = function() return clock end
+    shells.enabled = true
+    shells.update(1, false)
+    local h = hooks["lateUpdate"]
+    assert(h and shells.hook == "watching", "the hook on app.AppShell.lateUpdate: " .. tostring(shells.hook))
+    shells.take()
+    local function object(name, addr, at)             -- a game object
+        return { get_address = function() return addr end, get_Name = function() return name end,
+            get_Transform = function() return { get_Position = function() return vec(at[1], at[2], at[3]) end } end,
+            call = function() return { get_elements = function() return {} end } end }
+    end
+    local shooter = object("Em0099_00_0_1_0", 440100, { 0, 0, 0 })
+    -- a shell: its game object, its shooter, which of the shooter's shells, and a request-set
+    -- collider with two sets - set 7 (nothing in it) and set 3 (one ball)
+    local function shell(addr, name, hash, owner, st)
+        local go = object(name, addr + 1, st.at)
+        local col = { get_Enabled = function() return st.enabled end,
+            get_GameObject = function() return go end,
+            get_TransformedShape = function()
+                return { get_type_definition = function() return { get_name = function() return "SphereShape" end } end,
+                    get_Center = function() return vec(st.at[1], st.at[2] + 1, st.at[3]) end,
+                    get_Radius = function() return 0.8 end }
+            end }
+        local rsc = {
+            getRequestSetGroupsCount = function() return 1 end,
+            getNumRequestSetsFromIndex = function() return 2 end,
+            getRequestSetId = function(_, _, i) return i == 0 and 7 or 3 end,
+            getNumCollidablesFromIndex = function(_, _, s) return s == 1 and 1 or 0 end,
+            getCollidableFromIndex = function() return col end,
+        }
+        local hit = { get_field = function(_, n)
+            if n == "_ReqSetCol" then return rsc end
+            if n == "_CollisionResourceIndex" then return 0 end
+        end, call = function(_, n) assert(n == "getAttackCollisionID"); return st.set end }
+        return { __addr = addr, col = col,
+            get_GameObject = function() return go end,
+            get_ShellOwner = function() return owner end,
+            get_NameHash = function() return hash end,
+            get_type_definition = function() return { get_full_name = function() return "app.AppShell" end } end,
+            get_field = function(_, n)
+                if n == "_ColHitComponent" then return hit end
+                if n == "_LifeTimer" then return { get_field = function() return 5.0 end } end
+                if n == "_ShellUniqueIndex" then return 12 end
+            end }
+    end
+    local st = { at = { 10, 0, 20 }, enabled = true, set = 3 }
+    local bolt = shell(550100, "Em0099_00_Shell", 0xABCD, shooter, st)
+    local seen, places = shells.stats.shells, shells.stats.places
+    assert(h.pre({ 0, bolt }) == sdk.PreHookResult.CALL_ORIGINAL and h.post(5) == 5, "the game's own call goes on")
+    h.pre({ 0, bolt })                                -- (twice in one update: one look)
+    local live = shells.take()
+    local e = live[1]
+    assert(#live == 1 and e.name == "Em0099_00_Shell#0000ABCD" and e.owner == 440100 and e.sets == "3y"
+        and #e.shapes == 1 and e.shapes[1][1] == 10 and e.shapes[1][2] == 1 and e.shapes[1][3] == 20 and e.shapes[1][4] == 0.8,
+        "a live shell: which of its shooter's shells, whose, and the hitbox of the set it names: "
+        .. tostring(e and e.name) .. " " .. tostring(e and e.sets))
+    assert(shells.stats.shells == seen + 1, "one shell")
+    -- the next update: it has moved; its hitbox does not say that it is on - it is read all the same
+    clock = clock + 0.02
+    st.at[1], st.enabled = 12, false
+    h.pre({ 0, bolt })
+    live = shells.take()
+    assert(#live == 1 and live[1].id == e.id and live[1].sets == "3n" and live[1].shapes[1][1] == 12,
+        "followed from update to update: " .. tostring(live[1] and live[1].sets))
+    -- no set to read: the place it is at
+    clock = clock + 0.02
+    st.set = -1
+    h.pre({ 0, bolt })
+    live = shells.take()
+    assert(#live == 1 and live[1].sets == "p" and #live[1].shapes == 1 and live[1].shapes[1][1] == 12
+        and live[1].shapes[1][2] == 0 and live[1].shapes[1][4] == 0 and shells.stats.places == places + 1,
+        "nothing to read: where it is, without a size: " .. tostring(live[1] and live[1].sets))
+    st.set = 3
+    -- the hunter's own shells are counted and left alone
+    local mine = shell(550200, "Wp03Shell", 0x11, object("hunter", 440200, { 0, 0, 0 }), { at = { 1, 0, 1 }, enabled = true, set = 3 })
+    h.pre({ 0, mine })
+    assert(#shells.take() == 0 and shells.probe.others["Wp03Shell"].n == 1, "a shell of the hunter's is not a monster's")
+    -- a hit by the shell is known for what it is
+    local ev = { kind = "touch", body = true }
+    shells.note_hit({ call = function(_, n) return n == "get_AttackCollidable" and bolt.col or nil end }, ev)
+    assert(ev.shell == e.id, "a hit by a shell that is being read: " .. tostring(ev.shell))
+    -- what the probe file says about this kind of shell
+    local pe = shells.probe.shells["Em0099_00_Shell#0000ABCD"]
+    assert(pe and pe.n == 1 and pe.calls == 3 and pe.owner == "Em0099_00_0_1_0" and pe.type == "app.AppShell"
+        and pe.ids["3"] == 2 and pe.ids["-1"] == 1 and pe.enabled == 1 and pe.not_enabled == 2 and pe.life == 5.0
+        and pe.unique_index == 12 and pe.radius == 0.8 and #pe.collider == 3,
+        "the probe file: how often, which sets, how big: " .. tostring(pe and pe.calls))
+    assert(#pe.tracks == 1 and #pe.tracks[1] == 3 and pe.tracks[1][2] == "0.020,12.00,0.00,20.00,3n,12.00,1.00,20.00,0.80",
+        "the way of the first shells of a kind is written down: " .. tostring(pe.tracks[1] and pe.tracks[1][2]))
+    -- shells are taken from a pool and put back: the same object, later, is another shell
+    clock = clock + 2
+    h.pre({ 0, bolt })
+    live = shells.take()
+    assert(#live == 1 and live[1].id ~= e.id and shells.stats.shells == seen + 2 and pe.n == 2,
+        "the same object after a while: the next shell")
+    assert(shells.status_text():find("1 time(s) only a place", 1, true), "the menu: " .. shells.status_text())
+    -- a hook that cannot be made is said, once
+    local real_find, real_hook = sdk.find_type_definition, shells.hook
+    shells.hook = nil
+    sdk.find_type_definition = function(name)
+        if name == "app.AppShell" then return { get_method = function() return nil end } end
+        return real_find(name)
+    end
+    shells.update(2, false)
+    shells.update(3, false)
+    sdk.find_type_definition = real_find
+    assert(shells.hook:find("^failed: ") and shells.status_text():find("hook failed", 1, true),
+        "a hook that cannot be made: " .. tostring(shells.hook))
+    shells.hook = real_hook
+    util.clock = real_clock
+    logs[#logs + 1] = "harness: shells by their own update ok"
+end
+
 for _ = 1, 100 do run(cb.update); run(cb.frame) end   -- monster list gets built
 assert(notes_drawn > 0, "the on-screen note for a caught killing hit was not drawn")
 -- Recording fights is for whoever works on the timing logic: with nothing saved, it is off.

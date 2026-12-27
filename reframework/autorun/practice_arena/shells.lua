@@ -24,6 +24,24 @@
 -- shells every two seconds, and the first hits by something that is not the
 -- monster's body are looked at closely: the probe file then says what to try.
 --
+-- What the first way found (20 hours of fights, up to 2026-12-26): nothing.
+-- Assumption 1 is wrong. No shell the scans found has an app.ColliderSwitcher
+-- ("switcher": false, every one of them), so activateAttack is never called
+-- for a shell - not one call came in, and no recording has a single shell.
+--
+-- The second way. Every shell is an app.AppShell, a behaviour of its own game
+-- object, and the game calls its lateUpdate once a frame while it is in use.
+-- A hook on that call is told of every live shell (on_late_update). What the
+-- type dumps say a shell has: get_ShellOwner (the shooter's game object),
+-- get_NameHash (which of the shooter's shells it is - they all share one
+-- prefab, "Em0156_00_Shell" for Rey Dau), and _ColHitComponent, an
+-- app.mcShellColHit with _ReqSetCol (its request-set collider),
+-- _CollisionResourceIndex (the group) and getAttackCollisionID() (the set).
+-- The hitboxes of that set are read whether they say "enabled" or not, and
+-- when there is nothing to read the shell is still noted with the place it
+-- is at ("p"): the first thing to find out is where shells are and how they
+-- move. NOT yet confirmed in the game: all of it.
+--
 -- A shell lives for a moment. Nothing of it is kept from one update to the
 -- next but numbers and names; its hitboxes are read inside its own call,
 -- while it is certain to be there.
@@ -34,9 +52,10 @@ local M = {}
 M.enabled = true
 M.disabled = nil          -- a reason once it has given up
 M.stats = { calls = 0, shell_calls = 0, shells = 0, reads = 0, shapes = 0, no_set = 0, overflow = 0, scans = 0,
-    scan_found = 0, hits = 0, hits_known = 0, errors = {} }
+    scan_found = 0, hits = 0, hits_known = 0, updates = 0, places = 0, errors = {} }
 -- what was found, for reading outside the game (shells_probe.json)
-M.probe = { strangers = {}, shells = {}, silent = {}, hits = {} }
+M.probe = { strangers = {}, shells = {}, silent = {}, hits = {}, others = {} }
+M.hook = nil              -- "watching" once app.AppShell.lateUpdate is hooked, else why not
 M.types = {}              -- component types seen on shells: worth a type dump
 
 local GAP = 0.5           -- an address not heard from for this long (s) is somebody else by now
@@ -51,7 +70,13 @@ local stamp = 0
 local next_id = 1
 local types = {}          -- type name -> sdk.typeof(name), false when it is not there
 local type_seen = {}
-local names_n = { strangers = 0, shells = 0, silent = 0 }
+local names_n = { strangers = 0, shells = 0, silent = 0, others = 0 }
+local by_shell = {}       -- [app.AppShell address] = what is known about that shell
+-- Shells that are not a monster's, by the name of their game object: the hunter's own, the
+-- palico's, gestures. They are counted and left alone.
+local NOT_MINE = { "^Pl", "^Wp", "^Slinger", "^JustDodge", "^Gesture", "^ExEmote", "^Ot" }
+local MAX_TRACKS = 3      -- shells of one kind whose way is written down
+local MAX_TRACK = 80      -- places of one such way
 local errors = 0
 local dirty = false
 
@@ -296,9 +321,181 @@ function M.on_call(addr, args, lay)
     end
 end
 
+-- A shell that is heard from for the first time (the second way): whose it is, which of its
+-- shooter's shells, and - for the probe file - what it is made of.
+local function describe_shell(addr, shell, now)
+    local k = { addr = addr, shell = true, first = now, last = now, calls = 0, places = {}, stamp = -1, other = false }
+    local go = nil
+    local ok, err = pcall(function()
+        go = shell:get_GameObject()
+        k.go = go:get_address()
+        k.base = name_of(go)
+    end)
+    if not ok then note_error("describe shell", err) end
+    k.base = k.base or "?"
+    for _, pattern in ipairs(NOT_MINE) do
+        if k.base:find(pattern) then k.other = true end
+    end
+    if k.other then
+        local e = probe_entry("others", k.base, function() return { n = 0 } end)
+        if e then e.n = e.n + 1 end
+        return k
+    end
+    k.id = next_id
+    next_id = next_id + 1
+    local oks, erro = pcall(function()
+        local owner = shell:get_ShellOwner()
+        if owner then
+            k.owner = owner:get_address()
+            k.owner_name = name_of(owner)
+        end
+    end)
+    if not oks then note_error("owner", erro) end
+    -- which of the shooter's shells: they share one prefab, and so one name
+    local hash = nil
+    pcall(function() hash = shell:get_NameHash() end)
+    k.name = k.base .. (type(hash) == "number" and string.format("#%08X", hash & 0xFFFFFFFF) or "")
+    if k.go then by_go[k.go] = k end
+    M.stats.shells = M.stats.shells + 1
+    local e = probe_entry("shells", k.name, function()
+        local comps = go and components(go) or {}
+        wanted_types(comps)
+        local d = { n = 0, calls = 0, owner = k.owner_name or "none", type = "?", components = comps, collider = {},
+            kinds = {}, ids = {}, max_shapes = 0, longest = 0, enabled = 0, not_enabled = 0, tracks = {} }
+        pcall(function() d.type = tostring(shell:get_type_definition():get_full_name()) end)
+        pcall(function() d.collider = layout(shell:get_field("_ColHitComponent"):get_field("_ReqSetCol")) end)
+        pcall(function() d.life = shell:get_field("_LifeTimer"):get_field("_Limit") end)
+        pcall(function() d.unique_index = shell:get_field("_ShellUniqueIndex") end)
+        return d
+    end)
+    if e then
+        e.n = e.n + 1
+        if #e.tracks < MAX_TRACKS then
+            k.track = {}
+            e.tracks[#e.tracks + 1] = k.track
+        end
+    end
+    k.entry = e
+    return k
+end
+
+-- Called by the hook on app.AppShell.lateUpdate: once a frame for every shell that is in use.
+-- args[2] is the shell.
+function M.on_late_update(args)
+    if not M.enabled or M.disabled then return end
+    local st = M.stats
+    st.updates = st.updates + 1
+    local addr = sdk.to_int64(args[2])
+    local now = util.clock()
+    local k = by_shell[addr]
+    if k and now - k.last > GAP then -- (a shell is taken from a pool and put back: this is the next one to use it)
+        if k.go and by_go[k.go] == k then by_go[k.go] = nil end
+        k = nil
+    end
+    local shell = nil
+    if not k then
+        shell = sdk.to_managed_object(args[2])
+        if not shell then return end
+        k = describe_shell(addr, shell, now)
+        by_shell[addr] = k
+    end
+    k.last, k.calls = now, k.calls + 1
+    if k.other then return end
+    st.shell_calls = st.shell_calls + 1
+    if k.stamp == stamp then return end -- one look per shell and update
+    k.stamp = stamp
+    if live_n >= MAX_LIVE then
+        st.overflow = st.overflow + 1
+        return
+    end
+    shell = shell or sdk.to_managed_object(args[2])
+    if not shell then return end
+    local e = { key = addr, id = k.id, owner = k.owner, name = k.name, shapes = {}, sets = "" }
+    live_n = live_n + 1
+    live[live_n] = e
+    local pe = k.entry
+    if pe then
+        pe.calls = pe.calls + 1
+        if now - k.first > pe.longest then pe.longest = now - k.first end
+    end
+    -- where it is
+    local pos = shell:get_GameObject():get_Transform():get_Position()
+    -- its attack hitboxes: the request set its hit component names
+    local on = 0
+    local hit = shell:get_field("_ColHitComponent")
+    local rsc = hit and hit:get_field("_ReqSetCol") or nil
+    local id = hit and hit:call("getAttackCollisionID") or nil
+    local group = hit and hit:get_field("_CollisionResourceIndex") or nil
+    id = type(id) == "number" and math.tointeger(id) or nil
+    group = type(group) == "number" and math.tointeger(group) or 0
+    if pe then pe.ids[tostring(id)] = (pe.ids[tostring(id)] or 0) + 1 end
+    local s = (rsc and id and id >= 0) and place_of(k, rsc, group, id) or nil
+    if s == nil then
+        st.no_set = st.no_set + 1
+    else
+        st.reads = st.reads + 1
+        local n = rsc:getNumCollidablesFromIndex(group, s)
+        for i = 0, (type(n) == "number" and n or 0) - 1 do
+            if #e.shapes >= MAX_SHAPES then break end
+            local col = rsc:getCollidableFromIndex(group, s, i)
+            if col then
+                local shape, kind = hitbox.read_shape(col)
+                if shape then
+                    e.shapes[#e.shapes + 1] = shape
+                    st.shapes = st.shapes + 1
+                    if col:get_Enabled() == true then on = on + 1 end
+                    if pe and st.shapes < 4000 then pe.kinds[tostring(kind)] = (pe.kinds[tostring(kind)] or 0) + 1 end
+                end
+            end
+        end
+    end
+    if #e.shapes > 0 then
+        e.sets = tostring(id) .. (on > 0 and "y" or "n")
+    else
+        -- nothing to read: the place it is at, as a hitbox without a size
+        e.shapes[1] = { pos.x, pos.y, pos.z, 0 }
+        e.sets = "p"
+        st.places = st.places + 1
+    end
+    if pe then
+        if on > 0 then pe.enabled = pe.enabled + 1 else pe.not_enabled = pe.not_enabled + 1 end
+        if e.sets ~= "p" and #e.shapes > pe.max_shapes then
+            pe.max_shapes = #e.shapes
+            local sh = e.shapes[1]
+            pe.radius = sh[4]
+            pe.length = sh[5] and math.sqrt((sh[5] - sh[1]) ^ 2 + (sh[6] - sh[2]) ^ 2 + (sh[7] - sh[3]) ^ 2) or 0
+        end
+        dirty = true
+    end
+    local track = k.track
+    if track and #track < MAX_TRACK then
+        local sh = e.shapes[1]
+        track[#track + 1] = string.format("%.3f,%.2f,%.2f,%.2f,%s,%.2f,%.2f,%.2f,%.2f", now - k.first, pos.x, pos.y, pos.z,
+            e.sets, sh[1], sh[2], sh[3], sh[4])
+    end
+end
+
+-- Hooks app.AppShell.lateUpdate, once. A hook that cannot be made is said and not tried again.
+local function install()
+    M.hook = "not tried"
+    local ok, err = pcall(function()
+        local td = sdk.find_type_definition("app.AppShell")
+        local method = td and td:get_method("lateUpdate")
+        if not method then error("app.AppShell.lateUpdate is not there") end
+        sdk.hook(method, function(args)
+            local okc, e = pcall(M.on_late_update, args)
+            if not okc then note_error("lateUpdate", e) end
+            return sdk.PreHookResult.CALL_ORIGINAL
+        end, function(ret) return ret end)
+    end)
+    M.hook = ok and "watching" or ("failed: " .. tostring(err))
+    util.log("shell watcher: app.AppShell.lateUpdate - " .. M.hook)
+end
+
 -- The shells heard from since the last call, each { key, id, owner, name, sets, shapes }:
 --   id      a number of its own for every shell     owner   its shooter's game object address (or nil)
---   sets    which of its request sets were asked for, as text ("3y 5n")
+--   sets    which of its request sets were asked for, as text ("3y 5n"); "p": nothing was read,
+--           and its one shape is the place it is at, without a size
 --   shapes  its live hitboxes in world space, { x, y, z, r } or { x, y, z, r, x2, y2, z2 }
 -- The list is the caller's to keep. Once per game update.
 function M.take()
@@ -413,6 +610,7 @@ end
 --   watching: the move reader is watching a monster
 function M.update(frame, watching)
     if not M.enabled or M.disabled then return end
+    if not M.hook then install() end
     if watching and frame % 120 == 60 then scan() end
     if frame % 600 == 300 then
         -- (callers that are long gone: their addresses will be somebody else's)
@@ -420,6 +618,12 @@ function M.update(frame, watching)
         for addr, k in pairs(known) do
             if now - k.last > 5 then
                 known[addr] = nil
+                if k.go and by_go[k.go] == k then by_go[k.go] = nil end
+            end
+        end
+        for addr, k in pairs(by_shell) do
+            if now - k.last > 5 then
+                by_shell[addr] = nil
                 if k.go and by_go[k.go] == k then by_go[k.go] = nil end
             end
         end
@@ -431,8 +635,10 @@ function M.status_text()
     if M.disabled then return "off: " .. M.disabled end
     if not M.enabled then return "off" end
     local st = M.stats
-    return string.format("%d shell(s) seen, %d hitbox(es) read, %d hit(s) by something that is not the monster's body (%d of them by a shell that was being read)%s",
-        st.shells, st.shapes, st.hits, st.hits_known, errors > 0 and string.format(", %d error(s)", errors) or "")
+    return string.format("%d shell(s) seen, %d hitbox(es) read, %d time(s) only a place, %d hit(s) by something that is not the monster's body (%d of them by a shell that was being read)%s%s",
+        st.shells, st.shapes, st.places, st.hits, st.hits_known,
+        (M.hook and M.hook ~= "watching") and (" - hook " .. M.hook) or "",
+        errors > 0 and string.format(", %d error(s)", errors) or "")
 end
 
 hitbox.on_stranger = M.on_call
